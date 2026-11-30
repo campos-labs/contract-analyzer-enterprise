@@ -162,23 +162,32 @@ docker compose start worker app
 ```
 
 Restaure o par em um projeto Compose novo, com volumes vazios e a mesma
-versão da aplicação. O exemplo usa uma porta alternativa:
+versão da aplicação. Um dump pode conter sessões revogadas depois do
+backup. Limpe a tabela de sessões com a API e o worker parados e exija
+novo login após a restauração. O exemplo usa uma porta alternativa.
 
 ```bash
-docker compose -p cae-restore build app
-docker compose -p cae-restore up -d --wait db
-docker compose -p cae-restore cp "$backup_dir/postgres.dump" db:/tmp/cae.dump
-docker compose -p cae-restore exec -T db pg_restore --exit-on-error \
-  -U contract_analyzer -d contract_analyzer /tmp/cae.dump
-docker compose -p cae-restore exec -T db rm /tmp/cae.dump
-docker compose -p cae-restore run --rm --no-deps --user root \
-  -v "$backup_dir:/backup:ro" app \
-  tar --numeric-owner -C /data/documents -xzf /backup/documents.tar.gz
-APP_PORT=8001 docker compose -p cae-restore up -d
+(
+  set -e
+  docker compose -p cae-restore build app
+  docker compose -p cae-restore up -d --wait db
+  docker compose -p cae-restore cp "$backup_dir/postgres.dump" db:/tmp/cae.dump
+  docker compose -p cae-restore exec -T db pg_restore --exit-on-error \
+    -U contract_analyzer -d contract_analyzer /tmp/cae.dump
+  docker compose -p cae-restore exec -T db psql -X -v ON_ERROR_STOP=1 \
+    -U contract_analyzer -d contract_analyzer \
+    -c 'TRUNCATE TABLE cae_domain.sessions'
+  docker compose -p cae-restore exec -T db rm /tmp/cae.dump
+  docker compose -p cae-restore run --rm --no-deps --user root \
+    -v "$backup_dir:/backup:ro" app \
+    tar --numeric-owner -C /data/documents -xzf /backup/documents.tar.gz
+  APP_PORT=8001 docker compose -p cae-restore up -d
+)
 ```
 
-Confira o acesso ao workspace, o andamento, o mapa e o SHA-256 dos
-originais restaurados. Encerre o projeto de ensaio após a conferência.
+Confira que uma sessão anterior é recusada e que um novo login permite
+consultar o workspace, o andamento, o mapa e o SHA-256 dos originais
+restaurados. Encerre o projeto de ensaio após a conferência.
 
 ## Verificação da API
 

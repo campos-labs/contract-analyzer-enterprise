@@ -368,8 +368,13 @@ def _ready_for_retry(database, job):
     )
 
 
+@pytest.mark.parametrize(
+    'published_before_recovery',
+    [True, False],
+    ids=['existing-report', 'no-report'],
+)
 def test_recovery_rejects_stale_worker_and_preserves_published_result(
-    client, database, dsn, tmp_path
+    client, database, dsn, tmp_path, published_before_recovery
 ):
     workspace_id, command_id = _queued_inspection(client, database)
 
@@ -381,9 +386,10 @@ def test_recovery_rejects_stale_worker_and_preserves_published_result(
         async with open_pool(dsn) as pool, queue.open_async():
             old_worker = await manager.register_worker()
             first = await manager.fetch_job([INSPECTION_QUEUE], old_worker)
-            await _publish(pool, tmp_path, command_id, first)
+            if published_before_recovery:
+                await _publish(pool, tmp_path, command_id, first)
             initial_timestamp = _report_timestamp(database, command_id)
-            assert initial_timestamp is not None
+            assert (initial_timestamp is not None) is published_before_recovery
             await manager.unregister_worker(old_worker)
             await manager.recover_abandoned_inspections()
             _ready_for_retry(database, first)
@@ -391,13 +397,25 @@ def test_recovery_rejects_stale_worker_and_preserves_published_result(
             new_worker = await manager.register_worker()
             current = await manager.fetch_job([INSPECTION_QUEUE], new_worker)
             assert current.id == first.id
+            assert current.attempts == first.attempts + 1
+            await _publish(pool, tmp_path, command_id, first)
+            assert _report_timestamp(database, command_id) == initial_timestamp
             await manager.finish_job(first, Status.SUCCEEDED, False)
             assert _job_state(database, workspace_id)[0] == 'doing'
             await _publish(pool, tmp_path, command_id, current)
+            published_at = _report_timestamp(database, command_id)
+            assert published_at is not None
+            if published_before_recovery:
+                assert published_at == initial_timestamp
             await manager.finish_job(current, Status.SUCCEEDED, False)
             await manager.unregister_worker(new_worker)
-            assert _report_timestamp(database, command_id) == initial_timestamp
-            assert _job_state(database, workspace_id)[:2] == ('succeeded', 2)
+            assert _report_timestamp(database, command_id) == published_at
+            assert _job_state(database, workspace_id) == (
+                'succeeded',
+                2,
+                None,
+                True,
+            )
 
     _run(exercise())
 
