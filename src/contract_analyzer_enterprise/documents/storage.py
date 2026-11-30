@@ -15,18 +15,27 @@ class StorageError(ValueError):
     """A identidade ou a integridade do objeto local não confere."""
 
 
+def _sync_directory(path: Path) -> None:
+    if os.name == 'posix':
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
 class LocalDocumentStorage:
     def __init__(self, root: Path) -> None:
         self._root = root
 
     @staticmethod
-    def _key(revision: DocumentRevision) -> str:
+    def key(revision: DocumentRevision) -> str:
         if not _SHA256.fullmatch(revision.sha256) or revision.byte_size < 0:
             raise StorageError('Identidade de revisão inválida.')
         return f'originals/{revision.sha256}.docx'
 
     def read(self, revision: DocumentRevision) -> bytes:
-        path = self._root / self._key(revision)
+        path = self._root / self.key(revision)
         if path.is_symlink() or not path.is_file():
             raise StorageError('Original da revisão não é um arquivo local.')
         with path.open('rb') as file:
@@ -38,7 +47,7 @@ class LocalDocumentStorage:
         return raw
 
     def save(self, revision: DocumentRevision, raw: bytes) -> str:
-        key = self._key(revision)
+        key = self.key(revision)
         if len(raw) != revision.byte_size or (
             sha256(raw).hexdigest() != revision.sha256
         ):
@@ -62,4 +71,7 @@ class LocalDocumentStorage:
         finally:
             if staged is not None:
                 staged.unlink()
+        # No volume Linux, persiste os nomes antes de referenciá-los no banco.
+        _sync_directory(destination.parent)
+        _sync_directory(self._root)
         return key

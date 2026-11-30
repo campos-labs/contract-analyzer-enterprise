@@ -1,8 +1,12 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from contract_analyzer_enterprise import identity, workspace_routes
+from contract_analyzer_enterprise.database import open_pool
+from contract_analyzer_enterprise.jobs import queue_app
 from contract_analyzer_enterprise.settings import Settings
 
 logger = logging.getLogger('contract_analyzer_enterprise')
@@ -26,10 +30,22 @@ async def lifespan(app: FastAPI):
     logger.propagate = False
 
     logger.info('Aplicação iniciada')
+    app.state.password_checks = asyncio.Semaphore(2)
+    app.state.upload_slots = asyncio.Semaphore(2)
+    app.state.pool = None
+    app.state.queue = None
 
     try:
-        yield
+        if settings.database_url:
+            app.state.queue = queue_app(settings.database_url)
+            async with open_pool(settings.database_url) as pool:
+                app.state.pool = pool
+                yield
+        else:
+            yield
     finally:
+        app.state.pool = None
+        app.state.queue = None
         logger.info('Aplicação encerrada')
 
 
@@ -40,6 +56,8 @@ app = FastAPI(
     contact={'name': 'Campos Labs'},
     lifespan=lifespan,
 )
+app.include_router(identity.router)
+app.include_router(workspace_routes.router)
 
 
 @app.get('/healthz', tags=['Healthz'])

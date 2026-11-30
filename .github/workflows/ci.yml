@@ -19,6 +19,18 @@ jobs:
     name: quality
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+        env:
+          POSTGRES_DB: cae_test_integration
+          POSTGRES_USER: cae_test
+          POSTGRES_PASSWORD: cae-test-disposable
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U cae_test -d cae_test_integration"
+          --health-interval 2s --health-timeout 3s --health-retries 20
     steps:
       - name: Obter código
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,6 +54,8 @@ jobs:
 
       - name: Executar lint e testes com cobertura
         run: uv run --no-sync task test
+        env:
+          CAE_TEST_DATABASE_URL: postgresql://cae_test:cae-test-disposable@127.0.0.1:${{ job.services.postgres.ports[5432] }}/cae_test_integration
 
       - name: Construir distribuições Python
         run: uv build --no-sources
@@ -114,6 +128,12 @@ jobs:
             http://127.0.0.1:8000/healthz)
           test "$healthz_status" = '200'
           python3 -c 'import json; from pathlib import Path; assert json.loads(Path("/tmp/healthz.json").read_text()) == {"status": "ok"}'
+
+      - name: Verificar migração e worker
+        run: |
+          migration=$(docker compose ps -a -q migrate)
+          test "$(docker inspect --format='{{.State.ExitCode}}' "$migration")" = 0
+          docker compose ps --status running --services | grep -Fx worker
 
       - name: Mostrar logs
         if: always()

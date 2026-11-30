@@ -18,6 +18,7 @@ def test_log_level_defaults_to_info(monkeypatch):
 
 def test_log_level_accepts_debug(monkeypatch):
     monkeypatch.setenv('APP_LOG_LEVEL', 'DEBUG')
+    monkeypatch.delenv('APP_DATABASE_URL', raising=False)
 
     with TestClient(app):
         assert app.state.settings.log_level == 'DEBUG'
