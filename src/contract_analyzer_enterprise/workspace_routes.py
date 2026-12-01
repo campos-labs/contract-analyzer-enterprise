@@ -22,6 +22,7 @@ from .documents.opc import PackageError, PackageLimits
 from .documents.service import MAX_ATTACHMENTS, MAX_TOTAL_INPUT_BYTES
 from .documents.storage import LocalDocumentStorage, StorageError
 from .identity import require_mutation_user, require_user
+from .submission_originals import SubmissionOriginals
 
 _DOCX = (
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
@@ -164,14 +165,13 @@ async def _submission(
         )
         if existing is not None:
             return existing
-        await to_thread(
-            workspaces.store_originals,
+        originals = SubmissionOriginals(
+            LocalDocumentStorage(state.settings.storage_root),
             raw_files,
             revisions,
-            LocalDocumentStorage(state.settings.storage_root),
         )
         return await workspaces.schedule_inspection(
-            state.pool, state.queue, submission, revisions
+            state.pool, state.queue, submission, originals
         )
 
 

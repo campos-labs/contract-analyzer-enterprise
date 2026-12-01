@@ -135,10 +135,30 @@ inspeções associadas. Planeje o espaço para o histórico, os registros de
 fila e os pares de backup. Guarde os backups fora do checkout, com acesso
 restrito e prazo de retenção operacional definido.
 
-Arquivos publicados antes de um rollback podem ficar sem referência.
-Em manutenção com API e worker parados, compare os hashes em
-`cae_domain.document_revisions` com os nomes em `originals/` antes de
-remover qualquer objeto. Sessões e contadores de login deixam de valer
+O envio revalida a versão antes de publicar os originais. Em caso de
+rollback, a limpeza remove somente os arquivos criados pelo envio que
+continuarem sem referência. A publicação e a limpeza usam os mesmos
+locks por hash. A validação dos DOCX ocorre antes dessa transação. Use
+armazenamento separado para a CLI local.
+
+Uma queda do processo entre publicação e commit, ou uma falha na
+compensação, pode deixar originais sem referência ou arquivos
+`.upload-*.tmp`. Pare API, worker e demais escritores do volume e faça
+um backup. Liste os hashes protegidos no banco:
+
+```bash
+docker compose exec -T db psql -X -At -v ON_ERROR_STOP=1 \
+  -U contract_analyzer -d contract_analyzer \
+  -c 'SELECT DISTINCT sha256 FROM cae_domain.document_revisions ORDER BY sha256'
+```
+
+Em `originals/`, preserve todo `<sha256>.docx` da lista, inclusive os
+de revisões antigas. Revise e remova apenas os `<sha256>.docx` que
+faltarem na lista e os temporários `.upload-*.tmp` abandonados. Use o
+banco correspondente ao volume e confirme que a consulta terminou com
+sucesso antes de remover arquivos.
+
+Sessões e contadores de login deixam de valer
 após o vencimento. Remova as linhas com `expires_at <= now()` das tabelas
 `cae_domain.sessions` e `cae_domain.login_limits` na manutenção SQL.
 Para uma instalação fora do loopback, configure TLS, cookies seguros

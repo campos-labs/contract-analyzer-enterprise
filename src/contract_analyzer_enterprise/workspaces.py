@@ -1,5 +1,6 @@
 """Workspaces, revisões imutáveis e execução da inspeção documental."""
 
+import logging
 from asyncio import to_thread
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
@@ -19,6 +20,9 @@ from .documents.service import (
 from .documents.storage import LocalDocumentStorage
 from .documents.word import map_document
 from .jobs import enqueue_inspection
+from .submission_originals import SubmissionOriginals
+
+logger = logging.getLogger(__name__)
 
 
 class WorkspaceNotFound(LookupError):
@@ -94,15 +98,6 @@ def validate_originals(
     return tuple(revisions)
 
 
-def store_originals(
-    raw_files: Sequence[bytes],
-    revisions: tuple[DocumentRevision, ...],
-    storage: LocalDocumentStorage,
-) -> None:
-    for revision, raw in zip(revisions, raw_files, strict=True):
-        storage.save(revision, raw)
-
-
 def _fingerprint(
     request: InspectionRequest, revisions: tuple[DocumentRevision, ...]
 ) -> str:
@@ -158,58 +153,80 @@ async def schedule_inspection(
     pool,
     queue,
     request: InspectionRequest,
+    originals: SubmissionOriginals,
+) -> dict:
+    fingerprint = _fingerprint(request, originals.revisions)
+    try:
+        async with pool.connection() as connection:
+            existing = await _check_submission(
+                connection, request, fingerprint, lock=True
+            )
+            if existing is not None:
+                return existing
+            accepted = await _register_inspection(
+                connection, queue, request, fingerprint, originals.revisions
+            )
+            await originals.publish(connection)
+            return accepted
+    except BaseException:
+        # A conexão acima já encerrou a transação. Consulte referências sob
+        # os mesmos locks usando outra transação antes de remover arquivos.
+        try:
+            await originals.compensate(pool)
+        except Exception:
+            logger.exception('Falha ao compensar a publicação de originais.')
+        raise
+
+
+async def _register_inspection(
+    connection,
+    queue,
+    request: InspectionRequest,
+    fingerprint: str,
     revisions: tuple[DocumentRevision, ...],
 ) -> dict:
     workspace_id = request.workspace_id
-    fingerprint = _fingerprint(request, revisions)
-    async with pool.connection() as connection:
-        existing = await _check_submission(
-            connection, request, fingerprint, lock=True
-        )
-        if existing is not None:
-            return existing
-
-        command_id = uuid4()
-        version = request.expected_version + 1
-        job_id = await enqueue_inspection(
-            queue, connection, command_id, workspace_id
-        )
-        await connection.execute(
+    command_id = uuid4()
+    version = request.expected_version + 1
+    job_id = await enqueue_inspection(
+        queue, connection, command_id, workspace_id
+    )
+    await connection.execute(
+        """
+        INSERT INTO cae_domain.inspections
+            (id, workspace_id, requested_by, version, idempotency_key,
+             input_sha256, job_id)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            command_id,
+            workspace_id,
+            request.owner_id,
+            version,
+            request.key,
+            fingerprint,
+            job_id,
+        ),
+    )
+    async with connection.cursor() as cursor:
+        await cursor.executemany(
             """
-            INSERT INTO cae_domain.inspections
-                (id, workspace_id, requested_by, version, idempotency_key,
-                 input_sha256, job_id)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO cae_domain.document_revisions
+                (id, inspection_id, position, sha256, byte_size)
+            VALUES (%s, %s, %s, %s, %s)
             """,
-            (
-                command_id,
-                workspace_id,
-                request.owner_id,
-                version,
-                request.key,
-                fingerprint,
-                job_id,
-            ),
+            [
+                (uuid4(), command_id, position, doc.sha256, doc.byte_size)
+                for position, doc in enumerate(revisions)
+            ],
         )
-        async with connection.cursor() as cursor:
-            await cursor.executemany(
-                """
-                INSERT INTO cae_domain.document_revisions
-                    (id, inspection_id, position, sha256, byte_size)
-                VALUES (%s, %s, %s, %s, %s)
-                """,
-                [
-                    (uuid4(), command_id, position, doc.sha256, doc.byte_size)
-                    for position, doc in enumerate(revisions)
-                ],
-            )
-        await connection.execute(
-            """
-            UPDATE cae_domain.workspaces SET current_version = %s WHERE id = %s
-            """,
-            (version, workspace_id),
-        )
-        return {'command_id': command_id, 'version': version}
+    await connection.execute(
+        """
+        UPDATE cae_domain.workspaces SET current_version = %s WHERE id = %s
+        """,
+        (version, workspace_id),
+    )
+    return {'command_id': command_id, 'version': version}
 
 
 async def _revisions(connection, command_id: UUID) -> list[dict]:
