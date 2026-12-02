@@ -6,7 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from .model import DocumentMap, DocumentRevision, DocumentRole
-from .opc import PackageError, PackageLimits, read_package
+from .opc import DocxPackage, PackageError, PackageLimits, read_package
 from .storage import LocalDocumentStorage
 from .word import map_document
 
@@ -30,6 +30,13 @@ class InspectionReport:
     offsets: str = 'unicode_code_points_half_open'
 
 
+def validate_document(
+    raw: bytes, limits: PackageLimits
+) -> tuple[DocumentRevision, DocxPackage]:
+    package = read_package(raw, limits)
+    return DocumentRevision(sha256(raw).hexdigest(), len(raw)), package
+
+
 def _inspect_one(
     path: Path,
     limits: PackageLimits,
@@ -43,8 +50,7 @@ def _inspect_one(
     if len(raw) > cap:
         raise PackageError(f'Limite de entrada excedido: {path.name}')
 
-    revision = DocumentRevision(sha256(raw).hexdigest(), len(raw))
-    package = read_package(raw, limits)
+    revision, package = validate_document(raw, limits)
     return raw, map_document(package, revision), package.xml_node_count
 
 

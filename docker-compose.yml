@@ -1,9 +1,66 @@
+x-app-environment: &app-environment
+  APP_DATABASE_URL: postgresql://contract_analyzer@db:5432/contract_analyzer
+  PGPASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}
+  APP_LOG_LEVEL: ${APP_LOG_LEVEL:-INFO}
+
 services:
+  db:
+    image: postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    environment:
+      POSTGRES_DB: contract_analyzer
+      POSTGRES_USER: contract_analyzer
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    restart: unless-stopped
+
+  migrate:
+    image: ${COMPOSE_PROJECT_NAME}-runtime:local
+    pull_policy: never
+    command: ["python", "-m", "contract_analyzer_enterprise.migrate"]
+    environment: *app-environment
+    depends_on:
+      db:
+        condition: service_healthy
+
   app:
+    image: ${COMPOSE_PROJECT_NAME}-runtime:local
     build:
       context: .
       dockerfile: Dockerfile
-    env_file:
-      - .env
+    environment:
+      <<: *app-environment
+      APP_STORAGE_ROOT: /data/documents
+      APP_SESSION_COOKIE_SECURE: ${APP_SESSION_COOKIE_SECURE:-true}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - documents:/data/documents
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
+    restart: unless-stopped
+
+  worker:
+    image: ${COMPOSE_PROJECT_NAME}-runtime:local
+    pull_policy: never
+    command: ["python", "-m", "contract_analyzer_enterprise.worker"]
+    environment:
+      <<: *app-environment
+      APP_STORAGE_ROOT: /data/documents
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - documents:/data/documents
+    stop_grace_period: 35s
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  documents:

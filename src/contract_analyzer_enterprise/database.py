@@ -1,0 +1,34 @@
+"""Conexões PostgreSQL da aplicação e do armazenamento de checkpoints."""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from psycopg.conninfo import make_conninfo
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
+
+
+def checkpoint_conninfo(database_url: str) -> str:
+    return make_conninfo(
+        database_url, options='-csearch_path=cae_checkpoint,public'
+    )
+
+
+@asynccontextmanager
+async def open_pool(database_url: str) -> AsyncIterator[AsyncConnectionPool]:
+    # A conexão de negócio também precisa enxergar o schema da fila para
+    # que o Procrastinate nunca precise abrir outra transação para defer.
+    pool = AsyncConnectionPool(
+        make_conninfo(database_url, options='-csearch_path=cae_queue,public'),
+        kwargs={'row_factory': dict_row},
+        open=False,
+        min_size=1,
+        max_size=5,
+        timeout=5,
+    )
+    await pool.open()
+    try:
+        await pool.wait()
+        yield pool
+    finally:
+        await pool.close()

@@ -1,6 +1,8 @@
 # Contract Analyzer Enterprise
 
-Projeto para revisão rastreável de contratos B2B com decisões humanas. A base atual oferece inspeção local de DOCX e uma rota de saúde da API.
+Projeto para revisão rastreável de contratos B2B com decisões humanas. A base
+atual oferece inspeção DOCX pela CLI e pela API autenticada, com revisões
+persistentes e processamento por um worker recuperável.
 
 ## Pré-requisitos
 
@@ -38,9 +40,16 @@ Para usar o Docker Compose, crie o arquivo local de configuração a partir do e
 cp .env.example .env
 ```
 
-`APP_LOG_LEVEL` controla o nível de log da aplicação. Os valores aceitos são `DEBUG`, `INFO`, `WARNING` e `ERROR`; o padrão é `INFO`. Um valor inválido impede a inicialização. O nível configurado não altera os logs do Uvicorn. O arquivo `.env` é local e não deve ser versionado.
+`APP_LOG_LEVEL` aceita `DEBUG`, `INFO`, `WARNING` e `ERROR` (padrão `INFO`).
+O Compose lê `POSTGRES_PASSWORD` do mesmo arquivo para o banco e os clientes.
+Use o valor de exemplo apenas em desenvolvimento local. Mantenha o `.env`
+fora do Git. Em ambiente compartilhado use TLS, um segredo próprio, cookie
+seguro e credenciais de banco com privilégios de runtime separados da migração.
 
-O Compose passa as variáveis de `.env` ao container. Na execução local, o código não carrega esse arquivo automaticamente: defina as variáveis no ambiente do processo, quando necessário.
+O Compose define `APP_DATABASE_URL` e `APP_STORAGE_ROOT` internamente.
+O exemplo coloca `APP_SESSION_COOKIE_SECURE=false` para desenvolvimento HTTP
+em loopback. O padrão é `true`. Na execução nativa, defina as variáveis no
+ambiente do processo.
 
 ## Execução local
 
@@ -56,33 +65,149 @@ Para escolher o nível de log localmente:
 APP_LOG_LEVEL=DEBUG uv run python main.py
 ```
 
-A execução local escuta apenas em `127.0.0.1:8000`. A documentação interativa do FastAPI estará em `http://127.0.0.1:8000/docs`.
+A execução local escuta em `127.0.0.1:8000`. Use o Compose para a jornada
+persistente no ambiente padrão, incluindo o worker assíncrono em Linux.
 
 ## Execução com Docker Compose
 
-Na raiz do projeto, construa a imagem e inicie o container:
+Na raiz do projeto, construa a imagem e inicie a pilha:
 
 ```bash
-docker compose up --build
+docker compose up -d --build
+docker compose ps -a
 ```
 
-O container executa a aplicação instalada com Uvicorn em `0.0.0.0:8000`. O Compose publica a porta 8000 apenas em `127.0.0.1` no host. Para encerrar, use `Ctrl+C` e execute:
+O serviço `migrate` espera o PostgreSQL e conclui antes da API e do
+worker. API e worker usam a mesma imagem, executam como usuário sem
+privilégios e compartilham o volume de documentos. O banco tem volume
+próprio e fica na rede interna. A API é publicada em loopback na porta
+`APP_PORT` (padrão 8000).
+
+Para usar a inspeção persistente, cadastre um usuário com senha interativa:
+
+```bash
+docker compose exec app python -m contract_analyzer_enterprise.identity create-user revisor
+```
+
+Em `http://127.0.0.1:8000/docs`, faça login em `POST /api/v1/auth/login`
+com `username`, `password` e o cabeçalho `X-Login-Intent: login`.
+A resposta cria a sessão e entrega o `csrf_token` para o cabeçalho
+`X-CSRF-Token` das mutações autenticadas.
+
+Crie o workspace em `POST /api/v1/workspaces`. Envie o principal e os
+anexos em `POST /api/v1/workspaces/{id}/documents`, com uma chave
+`Idempotency-Key` UUID e a versão esperada do workspace (`0` no
+primeiro envio). Cada envio aceito cria uma versão completa, com
+`principal` e zero ou mais campos `anexos`. A resposta `202`
+identifica a inspeção para acompanhar em
+`GET /api/v1/workspaces/{id}/inspections/{command_id}`.
+O acesso a workspaces e downloads é limitado à conta que os criou.
+Use `GET /api/v1/workspaces/{id}/documents/{revision_id}/original`
+para baixar um original autorizado.
+
+Para encerrar a pilha e continuar com os mesmos volumes na próxima execução:
 
 ```bash
 docker compose down
 ```
 
-Para consultar os logs da aplicação:
+### Operação e recuperação
 
 ```bash
-docker compose logs -f app
+docker compose ps -a
+docker compose logs --tail 100 migrate worker
 ```
 
-Após alterar `.env`, recrie o container para aplicar os novos valores:
+O Compose reinicia API, worker e banco após falhas de processo. A migração
+deve aparecer com saída `0`. A fila usa heartbeat e o recuperador no worker
+para recolocar jobs abandonados em processamento após o reinício, mesmo
+sem nova requisição HTTP. Acompanhe a idade dos pendentes, a disponibilidade
+do worker e as falhas finais. Consulte o estado da inspeção pela API e use
+o identificador do comando para correlacionar os logs.
+
+A fila permite até três tentativas por inspeção, somando falhas
+transitórias e abandonos. O worker verifica a tentativa antes de publicar
+o mapa ou confirmar o job. Se o mapa já foi publicado, a reentrega
+reconhece o registro existente.
+
+Mantenha os documentos e revisões referenciados enquanto existirem
+inspeções associadas. Planeje o espaço para o histórico, os registros de
+fila e os pares de backup. Guarde os backups fora do checkout, com acesso
+restrito e prazo de retenção operacional definido.
+
+O envio revalida a versão antes de publicar os originais. Em caso de
+rollback, a limpeza remove somente os arquivos criados pelo envio que
+continuarem sem referência. A publicação e a limpeza usam os mesmos
+locks por hash. A validação dos DOCX ocorre antes dessa transação. Use
+armazenamento separado para a CLI local.
+
+Uma queda do processo entre publicação e commit, ou uma falha na
+compensação, pode deixar originais sem referência ou arquivos
+`.upload-*.tmp`. Pare API, worker e demais escritores do volume e faça
+um backup. Liste os hashes protegidos no banco:
 
 ```bash
-docker compose up -d --force-recreate
+docker compose exec -T db psql -X -At -v ON_ERROR_STOP=1 \
+  -U contract_analyzer -d contract_analyzer \
+  -c 'SELECT DISTINCT sha256 FROM cae_domain.document_revisions ORDER BY sha256'
 ```
+
+Em `originals/`, preserve todo `<sha256>.docx` da lista, inclusive os
+de revisões antigas. Revise e remova apenas os `<sha256>.docx` que
+faltarem na lista e os temporários `.upload-*.tmp` abandonados. Use o
+banco correspondente ao volume e confirme que a consulta terminou com
+sucesso antes de remover arquivos.
+
+Sessões e contadores de login deixam de valer
+após o vencimento. Remova as linhas com `expires_at <= now()` das tabelas
+`cae_domain.sessions` e `cae_domain.login_limits` na manutenção SQL.
+Para uma instalação fora do loopback, configure TLS, cookies seguros
+e credenciais próprias antes de usar documentos reais.
+
+### Backup e ensaio de restauração
+
+Em uma janela sem escritores, pare API e worker antes de capturar o banco
+e o volume. Guarde os dois arquivos como um par:
+
+```bash
+backup_dir="$(mktemp -d ../cae-backup.XXXXXX)"
+backup_dir="$(cd "$backup_dir" && pwd)"
+docker compose stop app worker
+docker compose exec -T db pg_dump -U contract_analyzer -d contract_analyzer -Fc -f /tmp/cae.dump
+docker compose cp db:/tmp/cae.dump "$backup_dir/postgres.dump"
+docker compose exec -T db rm /tmp/cae.dump
+docker compose run --rm --no-deps --user root -v "$backup_dir:/backup" app \
+  tar -C /data/documents -czf /backup/documents.tar.gz .
+docker compose start worker app
+```
+
+Restaure o par em um projeto Compose novo, com volumes vazios e a mesma
+versão da aplicação. Um dump pode conter sessões revogadas depois do
+backup. Limpe a tabela de sessões com a API e o worker parados e exija
+novo login após a restauração. O exemplo usa uma porta alternativa.
+
+```bash
+(
+  set -e
+  docker compose -p cae-restore build app
+  docker compose -p cae-restore up -d --wait db
+  docker compose -p cae-restore cp "$backup_dir/postgres.dump" db:/tmp/cae.dump
+  docker compose -p cae-restore exec -T db pg_restore --exit-on-error \
+    -U contract_analyzer -d contract_analyzer /tmp/cae.dump
+  docker compose -p cae-restore exec -T db psql -X -v ON_ERROR_STOP=1 \
+    -U contract_analyzer -d contract_analyzer \
+    -c 'TRUNCATE TABLE cae_domain.sessions'
+  docker compose -p cae-restore exec -T db rm /tmp/cae.dump
+  docker compose -p cae-restore run --rm --no-deps --user root \
+    -v "$backup_dir:/backup:ro" app \
+    tar --numeric-owner -C /data/documents -xzf /backup/documents.tar.gz
+  APP_PORT=8001 docker compose -p cae-restore up -d
+)
+```
+
+Confira que uma sessão anterior é recusada e que um novo login permite
+consultar o workspace, o andamento, o mapa e o SHA-256 dos originais
+restaurados. Encerre o projeto de ensaio após a conferência.
 
 ## Verificação da API
 
@@ -156,6 +281,12 @@ funciona offline.
 uv run --no-sync ruff format --check .
 uv run --no-sync task test
 ```
+
+Para incluir os testes de persistência e recuperação, defina
+`CAE_TEST_DATABASE_URL` para um banco PostgreSQL descartável e sem worker
+externo ativo. A suíte aplica migrações, cria dados sintéticos e inicia
+seus próprios processos de worker. O CI configura esse banco no job
+`quality`.
 
 A tarefa executa o lint e os testes sem depender de `.env` pessoal,
 credenciais ou serviços de negócio. A cobertura é informativa, sem

@@ -23,7 +23,13 @@ COPY . .
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-editable
 
+RUN groupadd --gid 10001 app \
+    && useradd --uid 10001 --gid 10001 --no-create-home app \
+    && install -d -o app -g app -m 0700 /data/documents
+
 ENV PATH="/app/.venv/bin:$PATH"
+
+USER app
 
 EXPOSE 8000
 
