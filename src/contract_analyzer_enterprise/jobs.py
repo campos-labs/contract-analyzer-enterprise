@@ -10,25 +10,23 @@ from procrastinate.jobs import Job, Status
 from procrastinate.manager import JobManager
 from psycopg import AsyncConnection
 
+from .settings import Settings
+
 INSPECTION_QUEUE = 'documents'
 INSPECTION_TASK = 'documents.inspect'
-MAX_ATTEMPTS = 3
-RETRY_DELAY_SECONDS = 5
-HEARTBEAT_SECONDS = 2
-STALLED_AFTER_SECONDS = 15
-REAPER_INTERVAL_SECONDS = 3
 
 _FINISH_JOB = 'SELECT procrastinate_finish_job_v1(%s, %s, %s)'
 _RETRY_JOB = 'SELECT procrastinate_retry_job_v2(%s, %s, %s, %s, %s)'
 logger = logging.getLogger(__name__)
 
 
-def queue_app(database_url: str) -> App:
+def queue_app(database_url: str, settings: Settings) -> App:
     return App(
         connector=PsycopgConnector(
             conninfo=database_url,
-            min_size=1,
-            max_size=4,
+            min_size=settings.queue_pool_min_size,
+            max_size=settings.queue_pool_max_size,
+            timeout=settings.queue_pool_acquire_timeout_seconds,
             kwargs={
                 'options': '-c search_path=cae_queue,public',
                 'application_name': 'cae-queue',
@@ -54,9 +52,10 @@ async def enqueue_inspection(
 class InspectionJobManager(JobManager):
     """Só permite que o dono da tentativa confirme ou reagende o job."""
 
-    def __init__(self, connector: PsycopgConnector):
+    def __init__(self, connector: PsycopgConnector, settings: Settings):
         super().__init__(connector)
         self.psycopg_connector = connector
+        self.settings = settings
         self._transition_failure = asyncio.get_running_loop().create_future()
 
     async def supervise_transitions(self) -> None:
@@ -119,7 +118,9 @@ class InspectionJobManager(JobManager):
     async def recover_abandoned_inspections(self) -> None:
         # O FK da fila coloca worker_id em NULL ao remover um heartbeat
         # expirado. Só então a recuperação pode adquirir o job.
-        await self.prune_stalled_workers(STALLED_AFTER_SECONDS)
+        await self.prune_stalled_workers(
+            self.settings.worker_stalled_after_seconds
+        )
         recovered = []
         async with self.psycopg_connector.pool.connection() as connection:
             cursor = await connection.execute(
@@ -133,14 +134,16 @@ class InspectionJobManager(JobManager):
                 (INSPECTION_QUEUE, INSPECTION_TASK),
             )
             for job_id, attempts in await cursor.fetchall():
-                exhausted = attempts + 1 >= MAX_ATTEMPTS
+                exhausted = (
+                    attempts + 1 >= self.settings.inspection_max_attempts
+                )
                 if exhausted:
                     await connection.execute(
                         _FINISH_JOB, (job_id, 'failed', False)
                     )
                 else:
                     retry_at = datetime.now(UTC) + timedelta(
-                        seconds=RETRY_DELAY_SECONDS
+                        seconds=self.settings.inspection_retry_delay_seconds
                     )
                     await connection.execute(
                         _RETRY_JOB, (job_id, retry_at, None, None, None)

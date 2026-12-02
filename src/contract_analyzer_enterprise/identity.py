@@ -25,16 +25,10 @@ from psycopg_pool import AsyncConnectionPool
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from .settings import Settings
+from .settings import MAX_PASSWORD_LENGTH, Settings
 
 router = APIRouter(prefix='/api/v1/auth', tags=['Identidade'])
 
-SESSION_SECONDS = 8 * 3600
-RATE_LIMIT_SECONDS = 5 * 60
-PER_USER_ATTEMPTS = 8
-PER_ADDRESS_ATTEMPTS = 25
-MIN_PASSWORD_LENGTH = 15
-MAX_PASSWORD_LENGTH = 256
 MAX_LOGIN_BYTES = 4096
 USERNAME = re.compile(r'[a-z0-9][a-z0-9._-]{2,63}')
 SESSION_TOKEN = re.compile(r'[A-Za-z0-9_-]{43}')
@@ -199,12 +193,13 @@ async def _consume_login_attempt(
     connection: psycopg.AsyncConnection[DictRow],
     bucket: str,
     limit: int,
+    window_seconds: int,
 ) -> bool:
     cursor = await connection.execute(
         """
         INSERT INTO cae_domain.login_limits AS limits
                (bucket, attempts, expires_at)
-        VALUES (%s, 1, now() + %s * interval '1 second')
+        VALUES (%s, 1, now() + %s::double precision * interval '1 second')
         ON CONFLICT (bucket) DO UPDATE
         SET attempts = CASE WHEN limits.expires_at <= now()
                             THEN 1 ELSE limits.attempts + 1 END,
@@ -214,7 +209,7 @@ async def _consume_login_attempt(
         WHERE limits.expires_at <= now() OR limits.attempts < %s
         RETURNING attempts
         """,
-        (sha256(bucket.encode()).digest(), RATE_LIMIT_SECONDS, limit),
+        (sha256(bucket.encode()).digest(), window_seconds, limit),
     )
     return await cursor.fetchone() is not None
 
@@ -223,12 +218,20 @@ async def _login_user(
     pool: AsyncConnectionPool[psycopg.AsyncConnection[DictRow]],
     username: str,
     address: str,
+    settings: Settings,
 ) -> DictRow | None:
+    window_seconds = settings.login_rate_limit_window_seconds
     async with pool.connection() as connection, connection.transaction():
         admitted = await _consume_login_attempt(
-            connection, f'address:{address}', PER_ADDRESS_ATTEMPTS
+            connection,
+            f'address:{address}',
+            settings.login_attempts_per_address,
+            window_seconds,
         ) and await _consume_login_attempt(
-            connection, f'user:{username}', PER_USER_ATTEMPTS
+            connection,
+            f'user:{username}',
+            settings.login_attempts_per_user,
+            window_seconds,
         )
         if admitted:
             cursor = await connection.execute(
@@ -243,7 +246,7 @@ async def _login_user(
     raise HTTPException(
         429,
         'Limite de tentativas atingido.',
-        headers={'Retry-After': str(RATE_LIMIT_SECONDS)},
+        headers={'Retry-After': str(window_seconds)},
     )
 
 
@@ -252,18 +255,19 @@ async def _create_session(
     user: DictRow,
     token: str,
     previous: str | None,
+    duration_seconds: int,
 ) -> None:
     async with pool.connection() as connection, connection.transaction():
         cursor = await connection.execute(
             """
             INSERT INTO cae_domain.sessions (token_digest, user_id, expires_at)
-            SELECT %s, id, now() + %s * interval '1 second'
+            SELECT %s, id, now() + %s::double precision * interval '1 second'
               FROM cae_domain.users
              WHERE id = %s AND password_digest = %s AND active
             """,
             (
                 _token_digest(token),
-                SESSION_SECONDS,
+                duration_seconds,
                 user['id'],
                 user['password_digest'],
             ),
@@ -311,7 +315,8 @@ async def login(
         raise HTTPException(403, 'Cabeçalho de login ausente ou inválido.')
     username, password = await _credentials(request)
     address = request.client.host if request.client else 'unknown'
-    user = await _login_user(pool, username, address)
+    settings = request.app.state.settings
+    user = await _login_user(pool, username, address, settings)
     stored = user['password_digest'] if user is not None else None
     async with request.app.state.password_checks:
         valid = await run_in_threadpool(_check_password, password, stored)
@@ -319,13 +324,18 @@ async def login(
         raise HTTPException(401, INVALID_CREDENTIALS)
 
     token = token_urlsafe(32)
-    await _create_session(pool, user, token, _session_token(request))
-    settings = request.app.state.settings
+    await _create_session(
+        pool,
+        user,
+        token,
+        _session_token(request),
+        settings.session_duration_seconds,
+    )
     response.headers['Cache-Control'] = 'no-store'
     response.set_cookie(
         key=_cookie_name(settings),
         value=token,
-        max_age=SESSION_SECONDS,
+        max_age=settings.session_duration_seconds,
         secure=settings.session_cookie_secure,
         httponly=True,
         samesite='lax',
@@ -370,10 +380,10 @@ def main() -> None:
     except ValueError as error:
         parser.error(str(error))
     password = getpass('Senha: ')
-    if not MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH:
+    minimum = settings.password_min_length
+    if not minimum <= len(password) <= MAX_PASSWORD_LENGTH:
         parser.error(
-            f'A senha deve ter {MIN_PASSWORD_LENGTH} a '
-            f'{MAX_PASSWORD_LENGTH} caracteres.'
+            f'A senha deve ter {minimum} a {MAX_PASSWORD_LENGTH} caracteres.'
         )
     if password != getpass('Confirme a senha: '):
         parser.error('As senhas não coincidem.')

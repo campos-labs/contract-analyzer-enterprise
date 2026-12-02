@@ -48,8 +48,57 @@ seguro e credenciais de banco com privilégios de runtime separados da migraçã
 
 O Compose define `APP_DATABASE_URL` e `APP_STORAGE_ROOT` internamente.
 O exemplo coloca `APP_SESSION_COOKIE_SECURE=false` para desenvolvimento HTTP
-em loopback. O padrão é `true`. Na execução nativa, defina as variáveis no
-ambiente do processo.
+em loopback. O padrão é `true`. O Compose usa o `.env` para interpolar as
+variáveis encaminhadas a cada serviço. Na execução nativa, exporte as
+variáveis ou passe-as no comando. A aplicação lê o ambiente na inicialização.
+
+| Variável | Padrão | Uso |
+| --- | ---: | --- |
+| `APP_SESSION_DURATION_SECONDS` | 28800 | Expiração no banco e `Max-Age` de sessões novas. Navegadores podem limitar quanto tempo mantêm o cookie. |
+| `APP_LOGIN_RATE_LIMIT_WINDOW_SECONDS` | 300 | Janela de novos buckets de login e cabeçalho `Retry-After`. |
+| `APP_LOGIN_ATTEMPTS_PER_USER` | 8 | Cota por nome de usuário. |
+| `APP_LOGIN_ATTEMPTS_PER_ADDRESS` | 25 | Cota por endereço, avaliada primeiro. As duas cotas podem ser ajustadas independentemente. |
+| `APP_PASSWORD_MIN_LENGTH` | 15 | Mínimo em caracteres para novas contas, de 1 a 256. Reduzir o valor permite criar senhas mais curtas. |
+| `APP_PASSWORD_CHECK_CONCURRENCY` | 2 | Verificações de senha simultâneas por processo da API. |
+| `APP_UPLOAD_CONCURRENCY` | 2 | Envios documentais simultâneos por processo da API. |
+| `APP_DB_POOL_MIN_SIZE` | 1 | Conexões iniciais do pool de negócio por processo da API ou do worker. |
+| `APP_DB_POOL_MAX_SIZE` | 5 | Máximo de conexões no pool de negócio por processo. |
+| `APP_DB_POOL_ACQUIRE_TIMEOUT_SECONDS` | 5 | Espera por conexão do pool de negócio. |
+| `APP_DB_POOL_STARTUP_TIMEOUT_SECONDS` | 30 | Espera pelas conexões iniciais do pool de negócio. |
+| `APP_QUEUE_POOL_MIN_SIZE` | 1 | Conexões iniciais do pool da fila. |
+| `APP_QUEUE_POOL_MAX_SIZE` | 4 | Máximo de conexões no pool da fila. |
+| `APP_QUEUE_POOL_ACQUIRE_TIMEOUT_SECONDS` | 30 | Espera por conexão do pool da fila. |
+| `APP_WORKER_CONCURRENCY` | 1 | Inspeções simultâneas por worker. |
+| `APP_WORKER_FETCH_POLL_INTERVAL_SECONDS` | 1 | Intervalo de polling por novos jobs. |
+| `APP_WORKER_HEARTBEAT_INTERVAL_SECONDS` | 2 | Intervalo entre atualizações de heartbeat. |
+| `APP_WORKER_STALLED_AFTER_SECONDS` | 15 | Idade do heartbeat para considerar o worker abandonado. |
+| `APP_WORKER_REAPER_INTERVAL_SECONDS` | 3 | Intervalo entre rodadas de recuperação. |
+| `APP_INSPECTION_MAX_ATTEMPTS` | 3 | Total de tentativas, incluindo a inicial. Com `1`, a inspeção tem uma única tentativa. |
+| `APP_INSPECTION_RETRY_DELAY_SECONDS` | 5 | Atraso para reagendar após falha transitória ou abandono. `0` permite reagendamento imediato. |
+
+Os timeouts de pool e o intervalo de polling aceitam segundos fracionários
+positivos. Os demais campos da tabela usam inteiros. O mínimo de cada pool
+deve ser positivo e caber no máximo. Dimensione conexões por réplica e
+reserve uma conexão adicional de `LISTEN` por worker. A instalação inicial
+da fila também pode abrir seu pool. O driver controla o timeout de conexão
+física por `connect_timeout` no DSN ou `PGCONNECT_TIMEOUT`. A abertura inicial
+do pool da fila usa os 30 segundos do conector Procrastinate.
+
+Use a mesma política de login nas réplicas que compartilham os buckets e
+a mesma política de recuperação nos workers da fila. Sessões já emitidas
+mantêm sua expiração. Buckets ativos mantêm a expiração gravada e usam as
+cotas atuais. O mínimo de senha vale no provisionamento e o verificador
+continua aceitando os digests existentes.
+
+Os formatos de credenciais e tokens, a proteção dos cookies e os limites
+de senha no login e de bytes no corpo seguem a política da aplicação.
+Os tetos de anexos e tamanho por DOCX também fazem parte do schema
+persistido. Os demais limites de entrada e do parser preservam a validação
+e o orçamento de processamento de originais já aceitos. O lote de
+recuperação limita os locks adquiridos por transação. A parada graciosa
+continua com 25 segundos no worker e o Compose dá 35 segundos antes da
+parada forçada. Altere esses dois tempos em conjunto se a implantação
+precisar de outro orçamento de desligamento.
 
 ## Execução local
 
@@ -67,6 +116,20 @@ APP_LOG_LEVEL=DEBUG uv run python main.py
 
 A execução local escuta em `127.0.0.1:8000`. Use o Compose para a jornada
 persistente no ambiente padrão, incluindo o worker assíncrono em Linux.
+
+Para executar a jornada persistente nativamente com PostgreSQL disponível,
+configure o mesmo DSN e caminho de armazenamento nos terminais da API e do
+worker. Por exemplo, após definir `APP_DATABASE_URL` no ambiente:
+
+```bash
+export APP_STORAGE_ROOT="$PWD/.cae-data"
+export APP_SESSION_COOKIE_SECURE=false # HTTP local em loopback
+uv run python -m contract_analyzer_enterprise.migrate
+APP_PASSWORD_MIN_LENGTH=18 uv run python -m contract_analyzer_enterprise.identity create-user operador
+# Inicie os dois processos em terminais que compartilhem as variáveis acima.
+APP_SESSION_DURATION_SECONDS=3600 uv run python main.py
+APP_WORKER_CONCURRENCY=2 uv run python -m contract_analyzer_enterprise.worker
+```
 
 ## Execução com Docker Compose
 
@@ -125,10 +188,12 @@ sem nova requisição HTTP. Acompanhe a idade dos pendentes, a disponibilidade
 do worker e as falhas finais. Consulte o estado da inspeção pela API e use
 o identificador do comando para correlacionar os logs.
 
-A fila permite até três tentativas por inspeção, somando falhas
-transitórias e abandonos. O worker verifica a tentativa antes de publicar
-o mapa ou confirmar o job. Se o mapa já foi publicado, a reentrega
-reconhece o registro existente.
+Por padrão, a fila permite até três tentativas por inspeção, somando falhas
+transitórias e abandonos. Mantenha folga entre heartbeat e abandono para
+atrasos de banco e agendamento. A cadência do recuperador, o backlog e o
+atraso de retry também afetam o tempo até a próxima execução. O worker
+verifica a tentativa antes de publicar o mapa ou confirmar o job. Se o mapa
+já foi publicado, a reentrega reconhece o registro existente.
 
 Mantenha os documentos e revisões referenciados enquanto existirem
 inspeções associadas. Planeje o espaço para o histórico, os registros de
