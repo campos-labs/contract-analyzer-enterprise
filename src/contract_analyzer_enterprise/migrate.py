@@ -39,7 +39,7 @@ async def _domain(connection: psycopg.AsyncConnection) -> None:
             )
 
 
-async def migrate(database_url: str) -> None:
+async def migrate(database_url: str, settings: Settings) -> None:
     async with await psycopg.AsyncConnection.connect(
         database_url, autocommit=True
     ) as connection:
@@ -53,7 +53,7 @@ async def migrate(database_url: str) -> None:
             "SELECT to_regclass('cae_queue.procrastinate_jobs')"
         )
         if (await cursor.fetchone())[0] is None:
-            queue = queue_app(database_url)
+            queue = queue_app(database_url, settings)
             async with queue.open_async():
                 await queue.schema_manager.apply_schema_async()
         await connection.execute('CREATE SCHEMA IF NOT EXISTS cae_checkpoint')
@@ -64,9 +64,12 @@ async def migrate(database_url: str) -> None:
 
 
 def main() -> None:
-    if not (database_url := Settings().database_url):
+    settings = Settings()
+    if not (database_url := settings.database_url):
         raise SystemExit('Configure APP_DATABASE_URL para executar migrações.')
-    asyncio.run(migrate(database_url), loop_factory=asyncio.SelectorEventLoop)
+    asyncio.run(
+        migrate(database_url, settings), loop_factory=asyncio.SelectorEventLoop
+    )
     print('Migrações aplicadas.')
 
 

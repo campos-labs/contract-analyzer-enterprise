@@ -12,13 +12,8 @@ from psycopg_pool import PoolTimeout
 
 from .database import open_pool
 from .jobs import (
-    HEARTBEAT_SECONDS,
     INSPECTION_QUEUE,
     INSPECTION_TASK,
-    MAX_ATTEMPTS,
-    REAPER_INTERVAL_SECONDS,
-    RETRY_DELAY_SECONDS,
-    STALLED_AFTER_SECONDS,
     InspectionJobManager,
     queue_app,
 )
@@ -26,10 +21,28 @@ from .settings import Settings
 from .workspaces import process_inspection
 
 
-async def _recover_forever(manager: InspectionJobManager) -> None:
+def _inspection_retry(settings: Settings) -> RetryStrategy | bool:
+    if settings.inspection_max_attempts == 1:
+        return False
+    return RetryStrategy(
+        max_attempts=settings.inspection_max_attempts - 1,
+        wait=settings.inspection_retry_delay_seconds,
+        retry_exceptions=(
+            OperationalError,
+            PoolTimeout,
+            TimeoutError,
+            BlockingIOError,
+            JobAborted,
+        ),
+    )
+
+
+async def _recover_forever(
+    manager: InspectionJobManager, interval_seconds: int
+) -> None:
     while True:
         await manager.recover_abandoned_inspections()
-        await asyncio.sleep(REAPER_INTERVAL_SECONDS)
+        await asyncio.sleep(interval_seconds)
 
 
 async def run_worker(settings: Settings) -> None:
@@ -37,29 +50,19 @@ async def run_worker(settings: Settings) -> None:
     if not database_url:
         raise ValueError('APP_DATABASE_URL é obrigatória para o worker')
 
-    app = queue_app(database_url)
+    app = queue_app(database_url, settings)
     connector = app.connector
     assert isinstance(connector, PsycopgConnector)
-    manager = InspectionJobManager(connector)
+    manager = InspectionJobManager(connector, settings)
     app.job_manager = manager
 
-    async with open_pool(database_url) as pool, app.open_async():
+    async with open_pool(database_url, settings) as pool, app.open_async():
 
         @app.task(
             name=INSPECTION_TASK,
             queue=INSPECTION_QUEUE,
             pass_context=True,
-            retry=RetryStrategy(
-                max_attempts=MAX_ATTEMPTS - 1,
-                wait=RETRY_DELAY_SECONDS,
-                retry_exceptions=(
-                    OperationalError,
-                    PoolTimeout,
-                    TimeoutError,
-                    BlockingIOError,
-                    JobAborted,
-                ),
-            ),
+            retry=_inspection_retry(settings),
         )
         async def inspect(context: JobContext, command_id: str) -> None:
             worker_id = context.job.worker_id
@@ -78,15 +81,19 @@ async def run_worker(settings: Settings) -> None:
                 raise
 
         async with asyncio.TaskGroup() as group:
-            reaper = group.create_task(_recover_forever(manager))
+            reaper = group.create_task(
+                _recover_forever(
+                    manager, settings.worker_reaper_interval_seconds
+                )
+            )
             supervisor = group.create_task(manager.supervise_transitions())
             try:
                 await app.run_worker_async(
                     queues=[INSPECTION_QUEUE],
-                    concurrency=1,
-                    update_heartbeat_interval=HEARTBEAT_SECONDS,
-                    stalled_worker_timeout=STALLED_AFTER_SECONDS,
-                    fetch_job_polling_interval=1,
+                    concurrency=settings.worker_concurrency,
+                    update_heartbeat_interval=settings.worker_heartbeat_interval_seconds,
+                    stalled_worker_timeout=settings.worker_stalled_after_seconds,
+                    fetch_job_polling_interval=settings.worker_fetch_poll_interval_seconds,
                     shutdown_graceful_timeout=25,
                 )
             finally:
