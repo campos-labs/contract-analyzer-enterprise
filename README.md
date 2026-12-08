@@ -55,10 +55,10 @@ variáveis ou passe-as no comando. A aplicação lê o ambiente na inicializaç�
 | Variável | Padrão | Uso |
 | --- | ---: | --- |
 | `APP_SESSION_DURATION_SECONDS` | 28800 | Expiração no banco e `Max-Age` de sessões novas. Navegadores podem limitar quanto tempo mantêm o cookie. |
-| `APP_LOGIN_RATE_LIMIT_WINDOW_SECONDS` | 300 | Janela de novos buckets de login e cabeçalho `Retry-After`. |
+| `APP_LOGIN_RATE_LIMIT_WINDOW_SECONDS` | 300 | Janela de buckets de login novos ou renovados após expiração. |
 | `APP_LOGIN_ATTEMPTS_PER_USER` | 8 | Cota por nome de usuário. |
 | `APP_LOGIN_ATTEMPTS_PER_ADDRESS` | 25 | Cota por endereço, avaliada primeiro. As duas cotas podem ser ajustadas independentemente. |
-| `APP_PASSWORD_MIN_LENGTH` | 15 | Mínimo em caracteres para novas contas, de 1 a 256. Reduzir o valor permite criar senhas mais curtas. |
+| `APP_PASSWORD_MIN_LENGTH` | 15 | Mínimo em caracteres para novas contas, de 15 a 256. O ambiente pode aumentar a exigência, respeitando o piso de 15. |
 | `APP_PASSWORD_CHECK_CONCURRENCY` | 2 | Verificações de senha simultâneas por processo da API. |
 | `APP_UPLOAD_CONCURRENCY` | 2 | Envios documentais simultâneos por processo da API. |
 | `APP_DB_POOL_MIN_SIZE` | 1 | Conexões iniciais do pool de negócio por processo da API ou do worker. |
@@ -87,8 +87,13 @@ do pool da fila usa os 30 segundos do conector Procrastinate.
 Use a mesma política de login nas réplicas que compartilham os buckets e
 a mesma política de recuperação nos workers da fila. Sessões já emitidas
 mantêm sua expiração. Buckets ativos mantêm a expiração gravada e usam as
-cotas atuais. O mínimo de senha vale no provisionamento e o verificador
-continua aceitando os digests existentes.
+cotas atuais. Mudanças na janela valem para buckets novos ou renovados após
+expiração. O cabeçalho `Retry-After` informa os segundos restantes para
+expirar o primeiro bucket que bloqueou a requisição, avaliando endereço
+antes de usuário. O mínimo de senha vale no provisionamento e o verificador
+continua aceitando os digests existentes. Ambientes com
+`APP_PASSWORD_MIN_LENGTH` entre 1 e 14 devem elevar o valor para pelo menos
+15 antes da atualização.
 
 Os formatos de credenciais e tokens, a proteção dos cookies e os limites
 de senha no login e de bytes no corpo seguem a política da aplicação.
