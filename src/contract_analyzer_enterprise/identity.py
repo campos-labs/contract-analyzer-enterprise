@@ -194,7 +194,8 @@ async def _consume_login_attempt(
     bucket: str,
     limit: int,
     window_seconds: int,
-) -> bool:
+) -> int | None:
+    bucket_digest = sha256(bucket.encode()).digest()
     cursor = await connection.execute(
         """
         INSERT INTO cae_domain.login_limits AS limits
@@ -209,9 +210,24 @@ async def _consume_login_attempt(
         WHERE limits.expires_at <= now() OR limits.attempts < %s
         RETURNING attempts
         """,
-        (sha256(bucket.encode()).digest(), window_seconds, limit),
+        (bucket_digest, window_seconds, limit),
     )
-    return await cursor.fetchone() is not None
+    if await cursor.fetchone() is not None:
+        return None
+
+    # O UPSERT mantém o registro bloqueado até o fim desta transação,
+    # mesmo quando sua condição impede o incremento do contador.
+    cursor = await connection.execute(
+        """
+        SELECT GREATEST(1, CEIL(EXTRACT(EPOCH FROM
+                   (expires_at - clock_timestamp()))))::bigint AS retry_after
+        FROM cae_domain.login_limits WHERE bucket = %s
+        """,
+        (bucket_digest,),
+    )
+    row = await cursor.fetchone()
+    assert row is not None
+    return row['retry_after']
 
 
 async def _login_user(
@@ -222,18 +238,20 @@ async def _login_user(
 ) -> DictRow | None:
     window_seconds = settings.login_rate_limit_window_seconds
     async with pool.connection() as connection, connection.transaction():
-        admitted = await _consume_login_attempt(
+        retry_after = await _consume_login_attempt(
             connection,
             f'address:{address}',
             settings.login_attempts_per_address,
             window_seconds,
-        ) and await _consume_login_attempt(
-            connection,
-            f'user:{username}',
-            settings.login_attempts_per_user,
-            window_seconds,
         )
-        if admitted:
+        if retry_after is None:
+            retry_after = await _consume_login_attempt(
+                connection,
+                f'user:{username}',
+                settings.login_attempts_per_user,
+                window_seconds,
+            )
+        if retry_after is None:
             cursor = await connection.execute(
                 """
                 SELECT id, username, password_digest
@@ -246,7 +264,7 @@ async def _login_user(
     raise HTTPException(
         429,
         'Limite de tentativas atingido.',
-        headers={'Retry-After': str(window_seconds)},
+        headers={'Retry-After': str(retry_after)},
     )
 
 

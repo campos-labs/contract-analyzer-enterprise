@@ -9,8 +9,9 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http import HTTPStatus
+from math import ceil
 from secrets import token_bytes
-from threading import Event
+from threading import Barrier, Event
 from time import monotonic, sleep
 from uuid import UUID, uuid4
 
@@ -108,6 +109,29 @@ def _login_response(client, username):
         headers={'X-Login-Intent': 'login'},
         json={'username': username, 'password': PASSWORD},
     )
+
+
+def _database_now(database):
+    return database.execute('SELECT clock_timestamp()').fetchone()[0]
+
+
+def _login_bucket(database, key):
+    return database.execute(
+        'SELECT attempts, expires_at FROM cae_domain.login_limits '
+        'WHERE bucket = %s',
+        (sha256(key.encode()).digest(),),
+    ).fetchone()
+
+
+def _assert_blocked_login(client, database, username, expires_at):
+    before = _database_now(database)
+    response = _login_response(client, username)
+    after = _database_now(database)
+    assert response.status_code == HTTPStatus.TOO_MANY_REQUESTS
+    minimum = max(1, ceil((expires_at - after).total_seconds()))
+    maximum = max(1, ceil((expires_at - before).total_seconds()))
+    assert minimum <= int(response.headers['Retry-After']) <= maximum
+    return response
 
 
 def _login(client, username):
@@ -840,9 +864,6 @@ def test_login_overrides_renew_expired_bucket(
             _login_response(configured, username).status_code == HTTPStatus.OK
         )
         after = datetime.now(UTC)
-        blocked = _login_response(configured, next_username)
-        assert blocked.status_code == HTTPStatus.TOO_MANY_REQUESTS
-        assert blocked.headers['Retry-After'] == '47'
         key = (
             f'address:{address}'
             if limited_bucket == 'address'
@@ -855,13 +876,125 @@ def test_login_overrides_renew_expired_bucket(
         ).fetchone()[0]
         duration = timedelta(seconds=47)
         assert before + duration <= expiry <= after + duration
+        _assert_blocked_login(configured, database, next_username, expiry)
         database.execute(
             'UPDATE cae_domain.login_limits '
             "SET expires_at = now() - interval '1 second' "
             'WHERE bucket = %s',
             (digest,),
         )
+        renewal_before = _database_now(database)
         assert (
             _login_response(configured, next_username).status_code
             == HTTPStatus.OK
         )
+        renewal_after = _database_now(database)
+        attempts, renewed_expiry = _login_bucket(database, key)
+        assert attempts == 1
+        assert (
+            renewal_before + duration
+            <= renewed_expiry
+            <= renewal_after + duration
+        )
+
+
+@pytest.mark.parametrize('limited_bucket', ['address', 'user'])
+def test_reduced_login_window_preserves_active_bucket(
+    client, database, monkeypatch, limited_bucket
+):
+    username = _account(database)
+    address = f'test-{uuid4().hex}'
+    monkeypatch.setenv('APP_LOGIN_RATE_LIMIT_WINDOW_SECONDS', '300')
+    monkeypatch.setenv(
+        'APP_LOGIN_ATTEMPTS_PER_ADDRESS',
+        '1' if limited_bucket == 'address' else '3',
+    )
+    monkeypatch.setenv(
+        'APP_LOGIN_ATTEMPTS_PER_USER', '1' if limited_bucket == 'user' else '3'
+    )
+    with _api_client(address) as configured:
+        assert (
+            _login_response(configured, username).status_code == HTTPStatus.OK
+        )
+
+    key = (
+        f'address:{address}'
+        if limited_bucket == 'address'
+        else f'user:{username}'
+    )
+    expiry = database.execute(
+        'UPDATE cae_domain.login_limits '
+        "SET expires_at = clock_timestamp() + interval '180 seconds' "
+        'WHERE bucket = %s RETURNING expires_at',
+        (sha256(key.encode()).digest(),),
+    ).fetchone()[0]
+    monkeypatch.setenv('APP_LOGIN_RATE_LIMIT_WINDOW_SECONDS', '60')
+    with _api_client(address) as configured:
+        _assert_blocked_login(configured, database, username, expiry)
+
+    assert _login_bucket(database, key) == (1, expiry)
+    assert _login_bucket(database, f'user:{username}')[0] == 1
+    expected_address_attempts = 1 if limited_bucket == 'address' else 2
+    assert (
+        _login_bucket(database, f'address:{address}')[0]
+        == expected_address_attempts
+    )
+
+
+def test_login_retry_after_supports_windows_beyond_int32(
+    client, database, monkeypatch
+):
+    username = _account(database)
+    window = 2**31 + 60
+    address = f'test-{uuid4().hex}'
+    monkeypatch.setenv('APP_LOGIN_RATE_LIMIT_WINDOW_SECONDS', str(window))
+    monkeypatch.setenv('APP_LOGIN_ATTEMPTS_PER_ADDRESS', '1')
+    with _api_client(address) as configured:
+        assert (
+            _login_response(configured, username).status_code == HTTPStatus.OK
+        )
+        expiry = _login_bucket(database, f'address:{address}')[1]
+        blocked = _assert_blocked_login(configured, database, username, expiry)
+
+    assert int(blocked.headers['Retry-After']) > 2**31 - 1
+
+
+@pytest.mark.parametrize('limited_bucket', ['address', 'user'])
+def test_concurrent_logins_respect_bucket_quotas(
+    client, database, monkeypatch, limited_bucket
+):
+    quota, requests = 2, 6
+    username = _account(database)
+    usernames = (
+        [username, _account(database)] * (requests // 2)
+        if limited_bucket == 'address'
+        else [username] * requests
+    )
+    address = f'test-{uuid4().hex}'
+    monkeypatch.setenv(
+        'APP_LOGIN_ATTEMPTS_PER_ADDRESS',
+        str(quota if limited_bucket == 'address' else requests),
+    )
+    monkeypatch.setenv(
+        'APP_LOGIN_ATTEMPTS_PER_USER',
+        str(quota if limited_bucket == 'user' else requests),
+    )
+    barrier = Barrier(requests)
+    with _api_client(address) as configured:
+
+        def login_concurrently(account):
+            barrier.wait(timeout=10)
+            return _login_response(configured, account).status_code
+
+        with ThreadPoolExecutor(requests) as executor:
+            statuses = list(executor.map(login_concurrently, usernames))
+
+    assert statuses.count(HTTPStatus.OK) == quota
+    assert statuses.count(HTTPStatus.TOO_MANY_REQUESTS) == requests - quota
+    address_attempts = quota if limited_bucket == 'address' else requests
+    assert _login_bucket(database, f'address:{address}')[0] == address_attempts
+    consumed = [
+        _login_bucket(database, f'user:{account}')
+        for account in set(usernames)
+    ]
+    assert sum(row[0] for row in consumed if row is not None) == quota
