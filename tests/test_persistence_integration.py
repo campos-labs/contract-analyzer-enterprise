@@ -998,3 +998,21 @@ def test_concurrent_logins_respect_bucket_quotas(
         for account in set(usernames)
     ]
     assert sum(row[0] for row in consumed if row is not None) == quota
+
+
+def test_provisioning_accepts_configured_password_minimum(
+    client, database, monkeypatch
+):
+    username = f'provision-{uuid4().hex}'
+    password = 'a' * 24
+    monkeypatch.setenv('APP_PASSWORD_MIN_LENGTH', str(len(password)))
+    monkeypatch.setattr('sys.argv', ['identity', 'create-user', username])
+    monkeypatch.setattr(identity, 'getpass', lambda _prompt: password)
+
+    identity.main()
+
+    stored = database.execute(
+        'SELECT password_digest FROM cae_domain.users WHERE username = %s',
+        (username,),
+    ).fetchone()[0]
+    assert identity._check_password(password.encode(), stored)

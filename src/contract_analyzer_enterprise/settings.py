@@ -34,7 +34,9 @@ def _validate_postgres_duration(
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix='APP_')
+    model_config = SettingsConfigDict(
+        env_prefix='APP_', hide_input_in_errors=True
+    )
 
     log_level: Literal['DEBUG', 'INFO', 'WARNING', 'ERROR'] = 'INFO'
     database_url: str | None = Field(default=None, repr=False)
@@ -45,7 +47,7 @@ class Settings(BaseSettings):
     login_rate_limit_window_seconds: int = Field(default=5 * 60, gt=0)
     login_attempts_per_user: _PostgresCounter = 8
     login_attempts_per_address: _PostgresCounter = 25
-    password_min_length: int = Field(default=15, ge=1, le=MAX_PASSWORD_LENGTH)
+    password_min_length: int = Field(default=15, ge=15, le=MAX_PASSWORD_LENGTH)
     password_check_concurrency: int = Field(default=2, gt=0)
     upload_concurrency: int = Field(default=2, gt=0)
 

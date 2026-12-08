@@ -103,6 +103,7 @@ def test_operational_settings_read_environment(
         ('login_attempts_per_user', '2147483648', 'login_attempts_per_user'),
         ('login_attempts_per_address', '0', 'login_attempts_per_address'),
         ('password_min_length', '257', 'password_min_length'),
+        ('password_min_length', '14', 'password_min_length'),
         ('password_check_concurrency', '-1', 'password_check_concurrency'),
         ('db_pool_max_size', '0', 'db_pool_max_size'),
         ('db_pool_min_size', '6', 'db_pool_min_size.*db_pool_max_size'),
@@ -158,6 +159,31 @@ def test_invalid_operational_settings(monkeypatch, field, value, message):
     monkeypatch.setenv(f'APP_{field.upper()}', value)
     with pytest.raises(ValidationError, match=message):
         Settings()
+
+
+@pytest.mark.parametrize('minimum', [15, 256])
+def test_password_minimum_accepts_boundaries(monkeypatch, minimum):
+    monkeypatch.setenv('APP_PASSWORD_MIN_LENGTH', str(minimum))
+    assert Settings().password_min_length == minimum
+
+
+@pytest.mark.parametrize('pool', ['db_pool', 'queue_pool'])
+def test_validation_message_hides_connection_credentials(monkeypatch, pool):
+    password = 'synthetic-password-do-not-log'
+    dsn = f'postgresql://synthetic:{password}@localhost/test'
+    monkeypatch.setenv('APP_DATABASE_URL', dsn)
+    monkeypatch.setenv(f'APP_{pool.upper()}_MIN_SIZE', '6')
+    monkeypatch.setenv(f'APP_{pool.upper()}_MAX_SIZE', '5')
+
+    with pytest.raises(ValidationError) as error:
+        Settings()
+
+    message = str(error.value)
+    assert f'{pool}_min_size' in message
+    assert f'{pool}_max_size' in message
+    assert 'input_value' not in message
+    assert dsn not in message
+    assert password not in message
 
 
 def test_invalid_operational_settings_prevent_pool_open(monkeypatch):
