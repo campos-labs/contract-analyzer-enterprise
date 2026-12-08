@@ -6,10 +6,12 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http import HTTPStatus
+from math import ceil
 from secrets import token_bytes
-from threading import Event
+from threading import Barrier, Event
 from time import monotonic, sleep
 from uuid import UUID, uuid4
 
@@ -33,11 +35,11 @@ from contract_analyzer_enterprise.database import (
 from contract_analyzer_enterprise.documents.storage import LocalDocumentStorage
 from contract_analyzer_enterprise.jobs import (
     INSPECTION_QUEUE,
-    MAX_ATTEMPTS,
     InspectionJobManager,
     queue_app,
 )
 from contract_analyzer_enterprise.migrate import migrate
+from contract_analyzer_enterprise.settings import Settings
 from contract_analyzer_enterprise.submission_originals import (
     SubmissionOriginals,
 )
@@ -57,8 +59,9 @@ def _run(coroutine):
 
 @pytest.fixture(scope='module')
 def dsn():
-    _run(migrate(TEST_DSN))
-    _run(migrate(TEST_DSN))
+    settings = Settings(database_url=TEST_DSN)
+    _run(migrate(TEST_DSN, settings))
+    _run(migrate(TEST_DSN, settings))
     return TEST_DSN
 
 
@@ -86,22 +89,53 @@ def client(dsn, tmp_path, monkeypatch):
     monkeypatch.setenv('APP_DATABASE_URL', dsn)
     monkeypatch.setenv('APP_STORAGE_ROOT', str(tmp_path))
     monkeypatch.setenv('APP_SESSION_COOKIE_SECURE', 'true')
-    with TestClient(
+    with _api_client() as http:
+        yield http
+
+
+def _api_client(address=None):
+    return TestClient(
         app,
         base_url='https://testserver',
         backend_options={'loop_factory': asyncio.SelectorEventLoop},
         raise_server_exceptions=False,
-        client=(f'test-{uuid4().hex}', 50000),
-    ) as http:
-        yield http
+        client=(address or f'test-{uuid4().hex}', 50000),
+    )
 
 
-def _login(client, username):
-    response = client.post(
+def _login_response(client, username):
+    return client.post(
         '/api/v1/auth/login',
         headers={'X-Login-Intent': 'login'},
         json={'username': username, 'password': PASSWORD},
     )
+
+
+def _database_now(database):
+    return database.execute('SELECT clock_timestamp()').fetchone()[0]
+
+
+def _login_bucket(database, key):
+    return database.execute(
+        'SELECT attempts, expires_at FROM cae_domain.login_limits '
+        'WHERE bucket = %s',
+        (sha256(key.encode()).digest(),),
+    ).fetchone()
+
+
+def _assert_blocked_login(client, database, username, expires_at):
+    before = _database_now(database)
+    response = _login_response(client, username)
+    after = _database_now(database)
+    assert response.status_code == HTTPStatus.TOO_MANY_REQUESTS
+    minimum = max(1, ceil((expires_at - after).total_seconds()))
+    maximum = max(1, ceil((expires_at - before).total_seconds()))
+    assert minimum <= int(response.headers['Retry-After']) <= maximum
+    return response
+
+
+def _login(client, username):
+    response = _login_response(client, username)
     assert response.status_code == HTTPStatus.OK, response.text
     cookie = response.headers['Set-Cookie']
     assert all(word in cookie for word in ('__Host-', 'HttpOnly', 'Secure'))
@@ -566,11 +600,14 @@ def test_recovery_rejects_stale_worker_and_preserves_published_result(
     workspace_id, command_id = _queued_inspection(client, database)
 
     async def exercise():
-        queue = queue_app(dsn)
+        queue = queue_app(dsn, app.state.settings)
         connector = queue.connector
         assert isinstance(connector, PsycopgConnector)
-        manager = InspectionJobManager(connector)
-        async with open_pool(dsn) as pool, queue.open_async():
+        manager = InspectionJobManager(connector, app.state.settings)
+        async with (
+            open_pool(dsn, app.state.settings) as pool,
+            queue.open_async(),
+        ):
             old_worker = await manager.register_worker()
             first = await manager.fetch_job([INSPECTION_QUEUE], old_worker)
             if published_before_recovery:
@@ -676,22 +713,55 @@ def test_ack_commit_failure_stops_worker_and_next_worker_recovers(
         assert _report_timestamp(database, command_id) == published_at
 
 
-def test_repeated_abandonment_exhausts_retry_limit(client, database, dsn):
+@pytest.mark.parametrize('policy', [(3, 5), (2, 0), (1, 0)])
+def test_repeated_abandonment_exhausts_retry_limit(
+    client, database, dsn, monkeypatch, policy
+):
+    attempt_budget, delay_seconds = policy
+    monkeypatch.setenv('APP_INSPECTION_MAX_ATTEMPTS', str(attempt_budget))
+    monkeypatch.setenv(
+        'APP_INSPECTION_RETRY_DELAY_SECONDS', str(delay_seconds)
+    )
+    monkeypatch.setenv('APP_WORKER_STALLED_AFTER_SECONDS', '60')
+    settings = Settings(database_url=dsn)
     workspace_id, command_id = _queued_inspection(client, database)
 
     async def exercise():
-        queue = queue_app(dsn)
+        queue = queue_app(dsn, settings)
         connector = queue.connector
         assert isinstance(connector, PsycopgConnector)
-        manager = InspectionJobManager(connector)
+        manager = InspectionJobManager(connector, settings)
         async with queue.open_async():
-            for expected in range(MAX_ATTEMPTS):
+            for expected in range(attempt_budget):
                 worker = await manager.register_worker()
                 job = await manager.fetch_job([INSPECTION_QUEUE], worker)
                 assert job.task_kwargs['command_id'] == command_id
                 assert job.attempts == expected
-                await manager.unregister_worker(worker)
+                database.execute(
+                    'UPDATE cae_queue.procrastinate_workers '
+                    "SET last_heartbeat = now() - interval '30 seconds' "
+                    'WHERE id = %s',
+                    (worker,),
+                )
                 await manager.recover_abandoned_inspections()
+                assert _job_state(database, workspace_id)[2] == worker
+                database.execute(
+                    'UPDATE cae_queue.procrastinate_workers '
+                    "SET last_heartbeat = now() - interval '70 seconds' "
+                    'WHERE id = %s',
+                    (worker,),
+                )
+                before = datetime.now(UTC)
+                await manager.recover_abandoned_inspections()
+                after = datetime.now(UTC)
+                if expected + 1 < attempt_budget:
+                    scheduled_at = database.execute(
+                        'SELECT scheduled_at '
+                        'FROM cae_queue.procrastinate_jobs WHERE id = %s',
+                        (job.id,),
+                    ).fetchone()[0]
+                    delay = timedelta(seconds=delay_seconds)
+                    assert before + delay <= scheduled_at <= after + delay
                 _ready_for_retry(database, job)
             worker = await manager.register_worker()
             assert await manager.fetch_job([INSPECTION_QUEUE], worker) is None
@@ -700,7 +770,7 @@ def test_repeated_abandonment_exhausts_retry_limit(client, database, dsn):
     _run(exercise())
     assert _job_state(database, workspace_id) == (
         'failed',
-        MAX_ATTEMPTS,
+        attempt_budget,
         None,
         False,
     )
@@ -731,3 +801,218 @@ def test_langgraph_checkpoint_resumes_in_new_connection(dsn):
             assert state == {'decision': 'accepted'}
 
     _run(pause_and_resume())
+
+
+def test_session_override_preserves_existing_sessions_and_passwords(
+    client, database, monkeypatch
+):
+    username = _account(database)
+    original = _login_response(client, username)
+    assert original.status_code == HTTPStatus.OK
+    cookie_name = '__Host-cae_session'
+    old_token = original.cookies[cookie_name]
+    monkeypatch.setenv('APP_SESSION_DURATION_SECONDS', '120')
+    monkeypatch.setenv('APP_PASSWORD_MIN_LENGTH', str(len(PASSWORD) + 1))
+
+    with _api_client() as configured:
+        retained = configured.get(
+            '/api/v1/auth/session',
+            headers={'Cookie': f'{cookie_name}={old_token}'},
+        )
+        assert retained.status_code == HTTPStatus.OK
+        before = datetime.now(UTC)
+        response = _login_response(configured, username)
+        after = datetime.now(UTC)
+        assert response.status_code == HTTPStatus.OK
+        assert 'Max-Age=120' in response.headers['set-cookie']
+
+    tokens = [old_token, response.cookies[cookie_name]]
+    expirations = [
+        database.execute(
+            'SELECT expires_at FROM cae_domain.sessions '
+            'WHERE token_digest = %s',
+            (sha256(token.encode()).digest(),),
+        ).fetchone()[0]
+        for token in tokens
+    ]
+    duration = timedelta(seconds=120)
+    assert before + duration <= expirations[1] <= after + duration
+    assert expirations[0] > expirations[1]
+
+
+@pytest.mark.parametrize('limited_bucket', ['address', 'user'])
+def test_login_overrides_renew_expired_bucket(
+    client, database, monkeypatch, limited_bucket
+):
+    username = _account(database)
+    other = _account(database)
+    monkeypatch.setenv('APP_LOGIN_RATE_LIMIT_WINDOW_SECONDS', '47')
+    monkeypatch.setenv(
+        'APP_LOGIN_ATTEMPTS_PER_ADDRESS',
+        '1' if limited_bucket == 'address' else '3',
+    )
+    monkeypatch.setenv(
+        'APP_LOGIN_ATTEMPTS_PER_USER', '1' if limited_bucket == 'user' else '3'
+    )
+
+    # Expand the coverage to the address shared by two distinct accounts.
+    next_username = other if limited_bucket == 'address' else username
+    address = f'test-{uuid4().hex}'
+    with _api_client(address) as configured:
+        before = datetime.now(UTC)
+        assert (
+            _login_response(configured, username).status_code == HTTPStatus.OK
+        )
+        after = datetime.now(UTC)
+        key = (
+            f'address:{address}'
+            if limited_bucket == 'address'
+            else f'user:{username}'
+        )
+        digest = sha256(key.encode()).digest()
+        expiry = database.execute(
+            'SELECT expires_at FROM cae_domain.login_limits WHERE bucket = %s',
+            (digest,),
+        ).fetchone()[0]
+        duration = timedelta(seconds=47)
+        assert before + duration <= expiry <= after + duration
+        _assert_blocked_login(configured, database, next_username, expiry)
+        database.execute(
+            'UPDATE cae_domain.login_limits '
+            "SET expires_at = now() - interval '1 second' "
+            'WHERE bucket = %s',
+            (digest,),
+        )
+        renewal_before = _database_now(database)
+        assert (
+            _login_response(configured, next_username).status_code
+            == HTTPStatus.OK
+        )
+        renewal_after = _database_now(database)
+        attempts, renewed_expiry = _login_bucket(database, key)
+        assert attempts == 1
+        assert (
+            renewal_before + duration
+            <= renewed_expiry
+            <= renewal_after + duration
+        )
+
+
+@pytest.mark.parametrize('limited_bucket', ['address', 'user'])
+def test_reduced_login_window_preserves_active_bucket(
+    client, database, monkeypatch, limited_bucket
+):
+    username = _account(database)
+    address = f'test-{uuid4().hex}'
+    monkeypatch.setenv('APP_LOGIN_RATE_LIMIT_WINDOW_SECONDS', '300')
+    monkeypatch.setenv(
+        'APP_LOGIN_ATTEMPTS_PER_ADDRESS',
+        '1' if limited_bucket == 'address' else '3',
+    )
+    monkeypatch.setenv(
+        'APP_LOGIN_ATTEMPTS_PER_USER', '1' if limited_bucket == 'user' else '3'
+    )
+    with _api_client(address) as configured:
+        assert (
+            _login_response(configured, username).status_code == HTTPStatus.OK
+        )
+
+    key = (
+        f'address:{address}'
+        if limited_bucket == 'address'
+        else f'user:{username}'
+    )
+    expiry = database.execute(
+        'UPDATE cae_domain.login_limits '
+        "SET expires_at = clock_timestamp() + interval '180 seconds' "
+        'WHERE bucket = %s RETURNING expires_at',
+        (sha256(key.encode()).digest(),),
+    ).fetchone()[0]
+    monkeypatch.setenv('APP_LOGIN_RATE_LIMIT_WINDOW_SECONDS', '60')
+    with _api_client(address) as configured:
+        _assert_blocked_login(configured, database, username, expiry)
+
+    assert _login_bucket(database, key) == (1, expiry)
+    assert _login_bucket(database, f'user:{username}')[0] == 1
+    expected_address_attempts = 1 if limited_bucket == 'address' else 2
+    assert (
+        _login_bucket(database, f'address:{address}')[0]
+        == expected_address_attempts
+    )
+
+
+def test_login_retry_after_supports_windows_beyond_int32(
+    client, database, monkeypatch
+):
+    username = _account(database)
+    window = 2**31 + 60
+    address = f'test-{uuid4().hex}'
+    monkeypatch.setenv('APP_LOGIN_RATE_LIMIT_WINDOW_SECONDS', str(window))
+    monkeypatch.setenv('APP_LOGIN_ATTEMPTS_PER_ADDRESS', '1')
+    with _api_client(address) as configured:
+        assert (
+            _login_response(configured, username).status_code == HTTPStatus.OK
+        )
+        expiry = _login_bucket(database, f'address:{address}')[1]
+        blocked = _assert_blocked_login(configured, database, username, expiry)
+
+    assert int(blocked.headers['Retry-After']) > 2**31 - 1
+
+
+@pytest.mark.parametrize('limited_bucket', ['address', 'user'])
+def test_concurrent_logins_respect_bucket_quotas(
+    client, database, monkeypatch, limited_bucket
+):
+    quota, requests = 2, 6
+    username = _account(database)
+    usernames = (
+        [username, _account(database)] * (requests // 2)
+        if limited_bucket == 'address'
+        else [username] * requests
+    )
+    address = f'test-{uuid4().hex}'
+    monkeypatch.setenv(
+        'APP_LOGIN_ATTEMPTS_PER_ADDRESS',
+        str(quota if limited_bucket == 'address' else requests),
+    )
+    monkeypatch.setenv(
+        'APP_LOGIN_ATTEMPTS_PER_USER',
+        str(quota if limited_bucket == 'user' else requests),
+    )
+    barrier = Barrier(requests)
+    with _api_client(address) as configured:
+
+        def login_concurrently(account):
+            barrier.wait(timeout=10)
+            return _login_response(configured, account).status_code
+
+        with ThreadPoolExecutor(requests) as executor:
+            statuses = list(executor.map(login_concurrently, usernames))
+
+    assert statuses.count(HTTPStatus.OK) == quota
+    assert statuses.count(HTTPStatus.TOO_MANY_REQUESTS) == requests - quota
+    address_attempts = quota if limited_bucket == 'address' else requests
+    assert _login_bucket(database, f'address:{address}')[0] == address_attempts
+    consumed = [
+        _login_bucket(database, f'user:{account}')
+        for account in set(usernames)
+    ]
+    assert sum(row[0] for row in consumed if row is not None) == quota
+
+
+def test_provisioning_accepts_configured_password_minimum(
+    client, database, monkeypatch
+):
+    username = f'provision-{uuid4().hex}'
+    password = 'a' * 24
+    monkeypatch.setenv('APP_PASSWORD_MIN_LENGTH', str(len(password)))
+    monkeypatch.setattr('sys.argv', ['identity', 'create-user', username])
+    monkeypatch.setattr(identity, 'getpass', lambda _prompt: password)
+
+    identity.main()
+
+    stored = database.execute(
+        'SELECT password_digest FROM cae_domain.users WHERE username = %s',
+        (username,),
+    ).fetchone()[0]
+    assert identity._check_password(password.encode(), stored)

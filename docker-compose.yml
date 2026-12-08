@@ -3,6 +3,17 @@ x-app-environment: &app-environment
   PGPASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}
   APP_LOG_LEVEL: ${APP_LOG_LEVEL:-INFO}
 
+x-business-pool: &business-pool
+  APP_DB_POOL_MIN_SIZE: ${APP_DB_POOL_MIN_SIZE-1}
+  APP_DB_POOL_MAX_SIZE: ${APP_DB_POOL_MAX_SIZE-5}
+  APP_DB_POOL_ACQUIRE_TIMEOUT_SECONDS: ${APP_DB_POOL_ACQUIRE_TIMEOUT_SECONDS-5}
+  APP_DB_POOL_STARTUP_TIMEOUT_SECONDS: ${APP_DB_POOL_STARTUP_TIMEOUT_SECONDS-30}
+
+x-queue-pool: &queue-pool
+  APP_QUEUE_POOL_MIN_SIZE: ${APP_QUEUE_POOL_MIN_SIZE-1}
+  APP_QUEUE_POOL_MAX_SIZE: ${APP_QUEUE_POOL_MAX_SIZE-4}
+  APP_QUEUE_POOL_ACQUIRE_TIMEOUT_SECONDS: ${APP_QUEUE_POOL_ACQUIRE_TIMEOUT_SECONDS-30}
+
 services:
   db:
     image: postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
@@ -23,7 +34,8 @@ services:
     image: ${COMPOSE_PROJECT_NAME}-runtime:local
     pull_policy: never
     command: ["python", "-m", "contract_analyzer_enterprise.migrate"]
-    environment: *app-environment
+    environment:
+      <<: [*app-environment, *queue-pool]
     depends_on:
       db:
         condition: service_healthy
@@ -34,9 +46,16 @@ services:
       context: .
       dockerfile: Dockerfile
     environment:
-      <<: *app-environment
+      <<: [*app-environment, *business-pool, *queue-pool]
       APP_STORAGE_ROOT: /data/documents
       APP_SESSION_COOKIE_SECURE: ${APP_SESSION_COOKIE_SECURE:-true}
+      APP_SESSION_DURATION_SECONDS: ${APP_SESSION_DURATION_SECONDS-28800}
+      APP_LOGIN_RATE_LIMIT_WINDOW_SECONDS: ${APP_LOGIN_RATE_LIMIT_WINDOW_SECONDS-300}
+      APP_LOGIN_ATTEMPTS_PER_USER: ${APP_LOGIN_ATTEMPTS_PER_USER-8}
+      APP_LOGIN_ATTEMPTS_PER_ADDRESS: ${APP_LOGIN_ATTEMPTS_PER_ADDRESS-25}
+      APP_PASSWORD_MIN_LENGTH: ${APP_PASSWORD_MIN_LENGTH-15}
+      APP_PASSWORD_CHECK_CONCURRENCY: ${APP_PASSWORD_CHECK_CONCURRENCY-2}
+      APP_UPLOAD_CONCURRENCY: ${APP_UPLOAD_CONCURRENCY-2}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -51,8 +70,15 @@ services:
     pull_policy: never
     command: ["python", "-m", "contract_analyzer_enterprise.worker"]
     environment:
-      <<: *app-environment
+      <<: [*app-environment, *business-pool, *queue-pool]
       APP_STORAGE_ROOT: /data/documents
+      APP_WORKER_CONCURRENCY: ${APP_WORKER_CONCURRENCY-1}
+      APP_WORKER_FETCH_POLL_INTERVAL_SECONDS: ${APP_WORKER_FETCH_POLL_INTERVAL_SECONDS-1}
+      APP_WORKER_HEARTBEAT_INTERVAL_SECONDS: ${APP_WORKER_HEARTBEAT_INTERVAL_SECONDS-2}
+      APP_WORKER_STALLED_AFTER_SECONDS: ${APP_WORKER_STALLED_AFTER_SECONDS-15}
+      APP_WORKER_REAPER_INTERVAL_SECONDS: ${APP_WORKER_REAPER_INTERVAL_SECONDS-3}
+      APP_INSPECTION_MAX_ATTEMPTS: ${APP_INSPECTION_MAX_ATTEMPTS-3}
+      APP_INSPECTION_RETRY_DELAY_SECONDS: ${APP_INSPECTION_RETRY_DELAY_SECONDS-5}
     depends_on:
       migrate:
         condition: service_completed_successfully

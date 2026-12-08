@@ -67,3 +67,20 @@ def test_session_requires_a_valid_cookie(identity_client):
     identity_client.cookies.set('__Host-cae_session', 'not-a-session-token')
     result = identity_client.get('/api/v1/auth/session')
     assert result.status_code == HTTPStatus.UNAUTHORIZED
+
+
+def test_create_user_rejects_password_below_configured_minimum(
+    monkeypatch, capsys
+):
+    monkeypatch.setattr('sys.argv', ['identity', 'create-user', 'example'])
+    monkeypatch.setenv('APP_DATABASE_URL', 'postgresql://unused')
+    monkeypatch.setenv('APP_PASSWORD_MIN_LENGTH', '24')
+    monkeypatch.setattr(
+        identity, 'getpass', lambda _prompt: 'uma-senha-de-teste'
+    )
+
+    with pytest.raises(SystemExit) as error:
+        identity.main()
+    parser_error_exit = 2
+    assert error.value.code == parser_error_exit
+    assert '24 a 256 caracteres' in capsys.readouterr().err

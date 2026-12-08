@@ -30,15 +30,17 @@ async def lifespan(app: FastAPI):
     logger.propagate = False
 
     logger.info('Aplicação iniciada')
-    app.state.password_checks = asyncio.Semaphore(2)
-    app.state.upload_slots = asyncio.Semaphore(2)
+    app.state.password_checks = asyncio.Semaphore(
+        settings.password_check_concurrency
+    )
+    app.state.upload_slots = asyncio.Semaphore(settings.upload_concurrency)
     app.state.pool = None
     app.state.queue = None
 
     try:
         if settings.database_url:
-            app.state.queue = queue_app(settings.database_url)
-            async with open_pool(settings.database_url) as pool:
+            app.state.queue = queue_app(settings.database_url, settings)
+            async with open_pool(settings.database_url, settings) as pool:
                 app.state.pool = pool
                 yield
         else:
