@@ -179,6 +179,30 @@ Para encerrar a pilha e continuar com os mesmos volumes na próxima execução:
 docker compose down
 ```
 
+### Portal de revisão focal
+
+Configure `APP_REVIEW_PUBLISHER_USERNAME` com o nome da conta que pode
+publicar e retirar regras. Forneça `APP_GEMINI_API_KEY` ao worker para
+habilitar o Hydrogen. Use apenas documentos autorizados para envio ao
+provider. Para uma demonstração, prefira DOCX sintéticos.
+
+1. Crie as contas `revisor` e `publicador` com o comando
+   `identity create-user` acima. Use `publicador` na configuração de
+   publicação e abra `http://127.0.0.1:8000/portal`.
+2. Como revisor, crie um workspace, envie o principal e o anexo e salve
+   o rascunho com instrução, texto da fonte e vigência.
+3. Em outra sessão do navegador, entre como publicador e publique a
+   versão. Volte ao workspace, selecione um trecho de cada documento e
+   solicite a análise FOCAL.
+4. Em **Resultados de revisão**, abra a execução para consultar a
+   conclusão, as citações e uma substituição, quando houver.
+
+Para comparar evidências, use um principal sintético com prazo de 45 dias
+para o Serviço A e uma fonte de 30 dias que permita exceções contratuais.
+Crie duas variantes de anexo com a exceção para A ou B. Após a retirada
+da fonte, uma nova execução deve indicar evidência insuficiente e zero
+tentativas do modelo. As execuções anteriores continuam no histórico.
+
 ### Operação e recuperação
 
 ```bash

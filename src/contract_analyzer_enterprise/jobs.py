@@ -14,6 +14,7 @@ from .settings import Settings
 
 INSPECTION_QUEUE = 'documents'
 INSPECTION_TASK = 'documents.inspect'
+FOCAL_TASK = 'reviews.focal'
 
 _FINISH_JOB = 'SELECT procrastinate_finish_job_v1(%s, %s, %s)'
 _RETRY_JOB = 'SELECT procrastinate_retry_job_v2(%s, %s, %s, %s, %s)'
@@ -47,6 +48,14 @@ async def enqueue_inspection(
         lock=f'inspection:{workspace_id}',
         connection=connection,
     ).defer_async(command_id=str(command_id))
+
+
+async def enqueue_focal(
+    app: App, connection: AsyncConnection, run_id: UUID
+) -> int:
+    return await app.configure_task(
+        FOCAL_TASK, queue=INSPECTION_QUEUE, connection=connection
+    ).defer_async(run_id=str(run_id))
 
 
 class InspectionJobManager(JobManager):
@@ -126,12 +135,12 @@ class InspectionJobManager(JobManager):
             cursor = await connection.execute(
                 """
                 SELECT id, attempts FROM procrastinate_jobs
-                WHERE queue_name = %s AND task_name = %s
+                WHERE queue_name = %s AND task_name IN (%s, %s)
                   AND status = 'doing' AND worker_id IS NULL
                 ORDER BY id LIMIT 32
                 FOR UPDATE SKIP LOCKED
                 """,
-                (INSPECTION_QUEUE, INSPECTION_TASK),
+                (INSPECTION_QUEUE, INSPECTION_TASK, FOCAL_TASK),
             )
             for job_id, attempts in await cursor.fetchall():
                 exhausted = (

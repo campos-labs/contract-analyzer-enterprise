@@ -45,7 +45,7 @@ def _document(tmp_path, role, *paragraphs):
     return ScopedDocument(role.value, role, document, (document.units[0].id,))
 
 
-def _scope(tmp_path, service='B', payment=PAYMENT):
+def make_scope(tmp_path, service='B', payment=PAYMENT):
     return (
         _document(
             tmp_path, DocumentRole.PRIMARY, payment, 'Tema fora do recorte.'
@@ -101,7 +101,7 @@ def _evaluate(documents, interpret, sources=(SOURCE,)):
 def test_focal_reconciles_both_documents_and_only_proposes_for_finding(
     tmp_path, service, status
 ):
-    documents = _scope(tmp_path, service)
+    documents = make_scope(tmp_path, service)
     interpret = AsyncMock(
         return_value=json.dumps(_response(documents, service))
     )
@@ -134,13 +134,13 @@ def test_focal_reconciles_both_documents_and_only_proposes_for_finding(
 )
 def test_ineligible_source_uses_no_provider(tmp_path, sources):
     interpret = AsyncMock()
-    result = _evaluate(_scope(tmp_path), interpret, sources)
+    result = _evaluate(make_scope(tmp_path), interpret, sources)
     assert result.coverage == Coverage.INSUFFICIENT_EVIDENCE
     interpret.assert_not_awaited()
 
 
-def test_rejects_citation_from_unit_outside_focal_scope(tmp_path):
-    documents = _scope(tmp_path)
+def test_rejects_citation_from_unit_outside_focalmake_scope(tmp_path):
+    documents = make_scope(tmp_path)
     payload = _response(documents)
     excluded = documents[0].document.units[1]
     payload['citations'][0]['unit'] = excluded.id
@@ -152,7 +152,7 @@ def test_rejects_citation_from_unit_outside_focal_scope(tmp_path):
 
 
 def test_rejects_conclusion_missing_annex_citation(tmp_path):
-    documents = _scope(tmp_path)
+    documents = make_scope(tmp_path)
     payload = _response(documents)
     payload['citations'].pop()
     result = _evaluate(documents, AsyncMock(return_value=json.dumps(payload)))
@@ -161,7 +161,7 @@ def test_rejects_conclusion_missing_annex_citation(tmp_path):
 
 
 def test_ambiguous_edit_keeps_anchored_finding(tmp_path):
-    documents = _scope(
+    documents = make_scope(
         tmp_path, payment=f'{PAYMENT} O prazo de 45 dias é fixo.'
     )
     result = _evaluate(

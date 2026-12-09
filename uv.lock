@@ -156,6 +156,7 @@ source = { editable = "." }
 dependencies = [
     { name = "fastapi", extra = ["standard"] },
     { name = "httpx" },
+    { name = "jinja2" },
     { name = "langgraph-checkpoint-postgres" },
     { name = "lxml" },
     { name = "procrastinate" },
@@ -177,6 +178,7 @@ dev = [
 requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.163.1" },
     { name = "httpx", specifier = "==0.28.1" },
+    { name = "jinja2", specifier = ">=3.1,<4" },
     { name = "langgraph-checkpoint-postgres", specifier = "==3.2.1" },
     { name = "lxml", specifier = ">=6.1.3,<7" },
     { name = "procrastinate", specifier = "==3.12.0" },

@@ -1,6 +1,7 @@
 """Critérios da #11 contra PostgreSQL real e processos separados."""
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -25,6 +26,7 @@ from langgraph.types import Command, interrupt
 from procrastinate import PsycopgConnector
 from procrastinate.jobs import Status
 from psycopg import sql
+from test_review_semantic import EXCEPTION, PAYMENT, POLICY, make_scope
 
 from contract_analyzer_enterprise import identity, workspaces
 from contract_analyzer_enterprise.app import app
@@ -39,6 +41,11 @@ from contract_analyzer_enterprise.jobs import (
     queue_app,
 )
 from contract_analyzer_enterprise.migrate import migrate
+from contract_analyzer_enterprise.reviews import focal
+from contract_analyzer_enterprise.reviews.gemini import (
+    GeminiResponse,
+    GeminiUsage,
+)
 from contract_analyzer_enterprise.settings import Settings
 from contract_analyzer_enterprise.submission_originals import (
     SubmissionOriginals,
@@ -1016,3 +1023,147 @@ def test_provisioning_accepts_configured_password_minimum(
         (username,),
     ).fetchone()[0]
     assert identity._check_password(password.encode(), stored)
+
+
+def _queue_and_process_review(dsn, settings, run_id):
+    async def execute():
+        queue = queue_app(dsn, settings)
+        manager = InspectionJobManager(queue.connector, settings)
+        async with open_pool(dsn, settings) as pool, queue.open_async():
+            worker_id = await manager.register_worker()
+            job = await manager.fetch_job([INSPECTION_QUEUE], worker_id)
+            assert job.task_kwargs == {'run_id': run_id}
+            stale = focal.Attempt(job.id, worker_id, job.attempts + 1)
+            await focal.process(pool, settings, UUID(run_id), stale)
+            await focal.process(
+                pool,
+                settings,
+                UUID(run_id),
+                focal.Attempt(job.id, worker_id, job.attempts),
+            )
+            await manager.finish_job(job, Status.SUCCEEDED, False)
+            await manager.unregister_worker(worker_id)
+
+    _run(execute())
+
+
+def _controlled_focal_provider(calls):
+    async def generate(_self, *, prompt, **_options):
+        calls.append(prompt)
+        data = json.loads(prompt.split('\n', 1)[1])
+        primary, annex = data['units']
+        assert primary['text'] == PAYMENT
+        assert annex['text'] == EXCEPTION.format('B')
+        source_id, text = next(iter(data['sources'].items()))
+        payload = {
+            'outcome': 'finding',
+            'reason': 'A exceção vale para o Serviço B.',
+            'citations': [primary, annex],
+            'sources': [{'source': source_id, 'text': text}],
+            'replacement': {
+                'target': {**primary, 'text': '45 dias'},
+                'after': '30 dias',
+            },
+        }
+        return GeminiResponse(json.dumps(payload), 'controlled', GeminiUsage())
+
+    return generate
+
+
+def _draft_payment_rule(client, path, headers):
+    response = client.post(
+        f'{path}/policies',
+        headers=headers,
+        json={
+            'title': 'Prazo de pagamento',
+            'instruction': 'Verifique o Serviço A.',
+            'source_text': POLICY,
+            'valid_from': '2026-01-01',
+        },
+    )
+    assert response.status_code == HTTPStatus.CREATED, response.text
+    return response.json()['id']
+
+
+def _review_after_inspection(client, path, body, headers, dsn):
+    request_headers = {**headers, 'Idempotency-Key': str(uuid4())}
+    response = client.post(
+        f'{path}/reviews', headers=request_headers, json=body
+    )
+    assert response.status_code == HTTPStatus.ACCEPTED, response.text
+    run = response.json()['id']
+    assert client.post(
+        f'{path}/reviews',
+        headers=request_headers,
+        json=body,
+    ).json() == {'id': run}
+    _queue_and_process_review(dsn, Settings(), run)
+    return client.get(f'{path}/reviews/{run}').json()
+
+
+def test_focal_review_journey_with_separate_publisher(
+    dsn, database, monkeypatch, tmp_path
+):
+    owner, publisher = _account(database), _account(database)
+    monkeypatch.setenv('APP_DATABASE_URL', dsn)
+    monkeypatch.setenv('APP_STORAGE_ROOT', str(tmp_path))
+    monkeypatch.setenv('APP_SESSION_COOKIE_SECURE', 'true')
+    monkeypatch.setenv('APP_REVIEW_PUBLISHER_USERNAME', publisher)
+    monkeypatch.setenv('APP_GEMINI_API_KEY', 'synthetic-local-key')
+    make_scope(tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        focal.GeminiAdapter, 'generate', _controlled_focal_provider(calls)
+    )
+
+    with _api_client() as client:
+        assert 'portal-assets/portal.js' in client.get('/portal').text
+        assert client.get('/portal-assets/portal.js').is_success
+        headers = _login(client, owner)
+        workspace = _create(client, headers)
+        path = f'{BASE}/{workspace}'
+        policy = _draft_payment_rule(client, path, headers)
+        publication = f'/api/v1/policy-publication/{policy}'
+        assert (
+            client.post(f'{publication}/publish', headers=headers).status_code
+            == HTTPStatus.FORBIDDEN
+        )
+        assert client.post(
+            f'{publication}/publish', headers=_login(client, publisher)
+        ).is_success
+
+        headers = _login(client, owner)
+        upload = _upload(
+            client,
+            path,
+            {**headers, 'Idempotency-Key': str(uuid4())},
+            principal=(tmp_path / 'primary.docx').read_bytes(),
+            attachment=(tmp_path / 'attachment.docx').read_bytes(),
+        )
+        assert upload.status_code == HTTPStatus.ACCEPTED, upload.text
+        with _worker(dsn, tmp_path) as worker:
+            assert _wait_job(database, workspace, 'succeeded', worker)[3]
+        body = {
+            'inspection_id': upload.json()['command_id'],
+            'policy_id': policy,
+            'units': ['u000001', 'u000001'],
+            'authorized_for_gemini': True,
+        }
+        result = _review_after_inspection(client, path, body, headers, dsn)
+        assert result['provider_attempts'] == len(calls) == 1
+        assert result['result']['coverage'] == 'finding'
+        assert result['result']['proposal']['after'] == '30 dias'
+        assert client.get(f'{path}/reviews').json()[0]['id'] == result['id']
+
+        assert client.post(
+            f'{publication}/withdraw', headers=_login(client, publisher)
+        ).is_success
+        assert (
+            client.get(f'{path}/reviews/{result["id"]}').status_code
+            == HTTPStatus.NOT_FOUND
+        )
+        headers = _login(client, owner)
+        blocked = _review_after_inspection(client, path, body, headers, dsn)
+        assert blocked['provider_attempts'] == 0
+        assert blocked['result']['coverage'] == 'insufficient_evidence'
+        assert len(calls) == 1

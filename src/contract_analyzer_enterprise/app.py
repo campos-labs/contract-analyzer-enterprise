@@ -4,9 +4,10 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from contract_analyzer_enterprise import identity, workspace_routes
+from contract_analyzer_enterprise import identity, portal, workspace_routes
 from contract_analyzer_enterprise.database import open_pool
 from contract_analyzer_enterprise.jobs import queue_app
+from contract_analyzer_enterprise.reviews import routes as review_routes
 from contract_analyzer_enterprise.settings import Settings
 
 logger = logging.getLogger('contract_analyzer_enterprise')
@@ -60,6 +61,9 @@ app = FastAPI(
 )
 app.include_router(identity.router)
 app.include_router(workspace_routes.router)
+app.include_router(review_routes.router)
+app.include_router(portal.router)
+app.mount('/portal-assets', portal.assets, name='portal-assets')
 
 
 @app.get('/healthz', tags=['Healthz'])

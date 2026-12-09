@@ -8,6 +8,7 @@ license = "MIT"
 dependencies = [
     "fastapi[standard]>=0.163.1",
     "httpx==0.28.1",
+    "jinja2>=3.1,<4",
     "langgraph-checkpoint-postgres==3.2.1",
     "lxml>=6.1.3,<7",
     "procrastinate==3.12.0",

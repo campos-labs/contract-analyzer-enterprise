@@ -3,7 +3,7 @@ from pathlib import Path
 from sys import float_info
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 MAX_PASSWORD_LENGTH = 256
@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     database_url: str | None = Field(default=None, repr=False)
     storage_root: Path = Path('.cae-data')
     session_cookie_secure: bool = True
+    gemini_api_key: SecretStr | None = Field(default=None, repr=False)
+    review_publisher_username: str | None = None
 
     session_duration_seconds: int = Field(default=8 * 3600, gt=0)
     login_rate_limit_window_seconds: int = Field(default=5 * 60, gt=0)
