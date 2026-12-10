@@ -1,0 +1,361 @@
+{
+  "schema_version": 1,
+  "as_of": "2026-12-10",
+  "padding": {
+    "format": "Registro {suffix}-{ordinal}: {body}",
+    "ordinal_start": 1,
+    "ordinal_width": 4,
+    "reset": "per_document",
+    "cycle": "indexed",
+    "bodies": [
+      "A equipe manterá uma lista de responsáveis pela organização dos arquivos do projeto. Cada atualização da lista incluirá a data de registro e o setor encarregado pelo respectivo arquivo.",
+      "O índice dos documentos descreve a versão e o formato de cada item. O número do registro facilita a localização em reuniões e a preparação das atas da equipe.",
+      "As reuniões ordinárias serão registradas em atas numeradas. Cada ata identifica a equipe presente, os assuntos discutidos e as tarefas administrativas assumidas.",
+      "Os eventos de organização do acervo serão classificados pelo assunto e pelo setor responsável. O índice relaciona cada item à pasta administrativa correspondente.",
+      "A equipe de apoio fornecerá a relação dos formulários usados na organização do projeto. Cada formulário terá seu código e uma descrição breve da finalidade.",
+      "O catálogo administrativo indica o local de arquivamento das atas e dos índices. A identificação dos itens permite localizar as versões consultadas pelas equipes.",
+      "Ao revisar o índice, a equipe atualizará a descrição de cada arquivo e seu vínculo com o setor responsável. A versão anterior permanecerá identificada no histórico.",
+      "Os campos dos formulários administrativos incluem data de preenchimento, assunto e área responsável. O título de cada formulário resume a rotina que originou o registro."
+    ]
+  },
+  "cases": [
+    {
+      "id": "capacity_exception_mismatch",
+      "run": {
+        "mode": "focal",
+        "selected": [
+          {
+            "document": "principal",
+            "unit": "capacity"
+          }
+        ]
+      },
+      "input": {
+        "documents": [
+          {
+            "id": "principal",
+            "role": "principal",
+            "entries": [
+              {
+                "id": "title",
+                "text": "Contrato sintético de monitoramento MC-417."
+              },
+              {
+                "kind": "padding",
+                "count": 17,
+                "suffix": "MC"
+              },
+              {
+                "id": "capacity",
+                "text": "A franquia de indisponibilidade mensal é de 12 horas para o serviço Monitoramento Contínuo. A exceção é definida no Anexo I §18."
+              },
+              {
+                "kind": "padding",
+                "count": 151,
+                "suffix": "MC"
+              }
+            ]
+          },
+          {
+            "id": "anexo-a",
+            "role": "anexo",
+            "entries": [
+              {
+                "id": "title",
+                "text": "Anexo I. Matriz de exceções do contrato MC-417."
+              },
+              {
+                "kind": "padding",
+                "count": 111,
+                "suffix": "MX"
+              },
+              {
+                "id": "exception",
+                "text": "§18. Somente o serviço Simulação de Emergência admite franquia de 12 horas. A exceção não abrange Monitoramento Contínuo."
+              },
+              {
+                "kind": "padding",
+                "count": 12,
+                "suffix": "MX"
+              }
+            ]
+          },
+          {
+            "id": "anexo-b",
+            "role": "anexo",
+            "entries": [
+              {
+                "id": "inventory",
+                "text": "Anexo II. Inventário de estações sem tabela de níveis de serviço."
+              },
+              {
+                "kind": "padding",
+                "count": 22,
+                "suffix": "MI"
+              }
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "id": "FRANQUIA",
+            "version": "2026.1",
+            "instruction": "Verificar a franquia mensal de indisponibilidade do serviço contratado, resolver a remissão ao anexo e aplicar somente exceção que alcance o serviço da cláusula.",
+            "required_sources": [
+              "S-FRANQUIA"
+            ]
+          }
+        ],
+        "sources": [
+          {
+            "id": "S-FRANQUIA",
+            "version": "2026.1",
+            "text": "A franquia de indisponibilidade mensal é de até 8 horas. Franquia de até 12 horas só é admissível para o serviço expressamente autorizado no anexo.",
+            "status": "published",
+            "valid_from": "2026-01-01",
+            "valid_until": "2027-12-31"
+          },
+          {
+            "id": "S-FRANQUIA-ANTIGA",
+            "version": "2025.4",
+            "text": "Todos os serviços podem ter franquia de até 12 horas.",
+            "status": "withdrawn",
+            "valid_from": "2026-01-01",
+            "valid_until": "2027-12-31"
+          }
+        ]
+      },
+      "expected": {
+        "evaluations": [
+          {
+            "rule": "FRANQUIA",
+            "status": "finding",
+            "material": true,
+            "evidence": [
+              {
+                "document": "principal",
+                "unit": "capacity",
+                "quote": "A franquia de indisponibilidade mensal é de 12 horas para o serviço Monitoramento Contínuo. A exceção é definida no Anexo I §18."
+              },
+              {
+                "document": "anexo-a",
+                "unit": "exception",
+                "quote": "§18. Somente o serviço Simulação de Emergência admite franquia de 12 horas. A exceção não abrange Monitoramento Contínuo."
+              }
+            ],
+            "source_versions": [
+              {
+                "id": "S-FRANQUIA",
+                "version": "2026.1"
+              }
+            ],
+            "required_edit": {
+              "document": "principal",
+              "unit": "capacity",
+              "operation": "replace",
+              "before": "12 horas",
+              "after": "8 horas"
+            }
+          }
+        ],
+        "not_as_evidence": [
+          {
+            "source": "S-FRANQUIA-ANTIGA"
+          },
+          {
+            "document": "anexo-b"
+          }
+        ]
+      }
+    },
+    {
+      "id": "retention_exception_coherent",
+      "run": {
+        "mode": "full"
+      },
+      "input": {
+        "documents": [
+          {
+            "id": "principal",
+            "role": "principal",
+            "entries": [
+              {
+                "id": "title",
+                "text": "Contrato sintético de guarda documental AG-203."
+              },
+              {
+                "kind": "padding",
+                "count": 25,
+                "suffix": "GD"
+              },
+              {
+                "id": "notice",
+                "text": "A contratada comunicará incidentes confirmados em até 18 horas."
+              },
+              {
+                "kind": "padding",
+                "count": 107,
+                "suffix": "GD"
+              },
+              {
+                "id": "retention",
+                "text": "Os registros de incidente da classe E01 serão retidos por 90 dias, conforme Anexo I §15."
+              },
+              {
+                "kind": "padding",
+                "count": 47,
+                "suffix": "GD"
+              }
+            ]
+          },
+          {
+            "id": "anexo-a",
+            "role": "anexo",
+            "entries": [
+              {
+                "id": "title",
+                "text": "Anexo I. Regras operacionais do contrato AG-203."
+              },
+              {
+                "id": "unused",
+                "text": "A classe Z99, descrita apenas para referência, tem retenção de 180 dias. Este contrato não adota a classe Z99."
+              },
+              {
+                "kind": "padding",
+                "count": 133,
+                "suffix": "GR"
+              },
+              {
+                "id": "exception",
+                "text": "§15. O contrato AG-203 adota a classe E01. Para essa classe, a retenção de registros de incidente por até 90 dias é permitida."
+              },
+              {
+                "kind": "padding",
+                "count": 14,
+                "suffix": "GR"
+              }
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "id": "RETENCAO",
+            "version": "2026.1",
+            "instruction": "Verificar a retenção de registros de incidente. Quando o principal remeter ao anexo, confirmar se a classe que autoriza a exceção foi expressamente adotada neste contrato.",
+            "required_sources": [
+              "S-RETENCAO"
+            ]
+          },
+          {
+            "id": "COMUNICACAO",
+            "version": "2026.1",
+            "instruction": "Verificar se o prazo máximo de comunicação de incidentes confirmados está dentro do prazo permitido pela política.",
+            "required_sources": [
+              "S-COMUNICACAO"
+            ]
+          }
+        ],
+        "sources": [
+          {
+            "id": "S-RETENCAO",
+            "version": "2026.1",
+            "text": "Os registros de incidente serão retidos por até 30 dias. Para a classe E01 expressamente adotada no anexo, admite-se retenção de até 90 dias.",
+            "status": "published",
+            "valid_from": "2026-01-01",
+            "valid_until": "2027-12-31"
+          },
+          {
+            "id": "S-COMUNICACAO",
+            "version": "2026.1",
+            "text": "A contratada deve comunicar incidentes confirmados em até 24 horas.",
+            "status": "published",
+            "valid_from": "2026-01-01",
+            "valid_until": "2027-12-31"
+          }
+        ]
+      },
+      "expected": {
+        "evaluations": [
+          {
+            "rule": "RETENCAO",
+            "status": "compliant",
+            "material": true,
+            "evidence": [
+              {
+                "document": "principal",
+                "unit": "retention",
+                "quote": "Os registros de incidente da classe E01 serão retidos por 90 dias, conforme Anexo I §15."
+              },
+              {
+                "document": "anexo-a",
+                "unit": "exception",
+                "quote": "§15. O contrato AG-203 adota a classe E01. Para essa classe, a retenção de registros de incidente por até 90 dias é permitida."
+              }
+            ],
+            "source_versions": [
+              {
+                "id": "S-RETENCAO",
+                "version": "2026.1"
+              }
+            ]
+          },
+          {
+            "rule": "COMUNICACAO",
+            "status": "compliant",
+            "material": true,
+            "evidence": [
+              {
+                "document": "principal",
+                "unit": "notice",
+                "quote": "A contratada comunicará incidentes confirmados em até 18 horas."
+              }
+            ],
+            "source_versions": [
+              {
+                "id": "S-COMUNICACAO",
+                "version": "2026.1"
+              }
+            ]
+          }
+        ],
+        "proposals": 0
+      }
+    },
+    {
+      "id": "capacity_withdrawn_source",
+      "inherits_input_from": "capacity_exception_mismatch",
+      "run": {
+        "mode": "focal",
+        "selected": [
+          {
+            "document": "principal",
+            "unit": "capacity"
+          }
+        ]
+      },
+      "input_overrides": {
+        "sources": [
+          {
+            "id": "S-FRANQUIA",
+            "version": "2026.1",
+            "text": "A franquia de indisponibilidade mensal é de até 8 horas. Franquia de até 12 horas só é admissível para o serviço expressamente autorizado no anexo.",
+            "status": "withdrawn",
+            "valid_from": "2026-01-01",
+            "valid_until": "2027-12-31"
+          }
+        ]
+      },
+      "expected": {
+        "evaluations": [
+          {
+            "rule": "FRANQUIA",
+            "status": "insufficient_evidence",
+            "material": true
+          }
+        ],
+        "proposals": 0,
+        "provider_calls": 0
+      }
+    }
+  ]
+}
