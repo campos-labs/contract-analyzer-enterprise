@@ -6,7 +6,7 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http import HTTPStatus
@@ -28,7 +28,7 @@ from procrastinate.jobs import Status
 from psycopg import sql
 from test_review_semantic import EXCEPTION, PAYMENT, POLICY, make_scope
 
-from contract_analyzer_enterprise import identity, workspaces
+from contract_analyzer_enterprise import identity, worker, workspaces
 from contract_analyzer_enterprise.app import app
 from contract_analyzer_enterprise.database import (
     checkpoint_conninfo,
@@ -866,11 +866,11 @@ def test_login_overrides_renew_expired_bucket(
     next_username = other if limited_bucket == 'address' else username
     address = f'test-{uuid4().hex}'
     with _api_client(address) as configured:
-        before = datetime.now(UTC)
+        before = _database_now(database)
         assert (
             _login_response(configured, username).status_code == HTTPStatus.OK
         )
-        after = datetime.now(UTC)
+        after = _database_now(database)
         key = (
             f'address:{address}'
             if limited_bucket == 'address'
@@ -1167,3 +1167,155 @@ def test_focal_review_journey_with_separate_publisher(
         assert blocked['provider_attempts'] == 0
         assert blocked['result']['coverage'] == 'insufficient_evidence'
         assert len(calls) == 1
+
+
+def test_full_review_freezes_rules_and_checks_real_postgres_checkpoint(
+    dsn, database, monkeypatch, tmp_path
+):
+    owner, publisher = _account(database), _account(database)
+    monkeypatch.setenv('APP_DATABASE_URL', dsn)
+    monkeypatch.setenv('APP_STORAGE_ROOT', str(tmp_path))
+    monkeypatch.setenv('APP_REVIEW_PUBLISHER_USERNAME', publisher)
+    monkeypatch.setenv('APP_GEMINI_API_KEY', 'synthetic-key')
+    calls = []
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def generate(_self, *, prompt, **_options):
+        calls.append(prompt)
+        entered.set()
+        await release.wait()
+        payload = json.loads(prompt.split('\n', 1)[1])
+        reference, source = next(iter(payload['sources'].items()))
+        return GeminiResponse(
+            json.dumps({
+                'outcome': 'compliant',
+                'reason': 'Regra atendida.',
+                'citations': [payload['units'][0]],
+                'sources': [{'source': reference, 'text': source}],
+            }),
+            'controlled',
+            GeminiUsage(input_tokens=200, candidate_tokens=80),
+        )
+
+    monkeypatch.setattr(focal.GeminiAdapter, 'generate', generate)
+    with _api_client() as client:
+        headers = _login(client, owner)
+        workspace = _create(client, headers)
+        path = f'{BASE}/{workspace}'
+        _publish_full_test_rules(client, path, headers, publisher)
+        headers = _login(client, owner)
+        document = tmp_path / 'principal-full.docx'
+        rewrite_body(
+            document, '<w:p><w:r><w:t>Prazo de 30 dias.</w:t></w:r></w:p>'
+        )
+        upload = _upload(
+            client,
+            path,
+            {**headers, 'Idempotency-Key': str(uuid4())},
+            principal=document.read_bytes(),
+        )
+        assert upload.status_code == HTTPStatus.ACCEPTED, upload.text
+        with _worker(dsn, tmp_path) as worker:
+            assert _wait_job(database, workspace, 'succeeded', worker)[3]
+        body = {
+            'mode': 'full',
+            'inspection_id': upload.json()['command_id'],
+            'authorized_for_gemini': True,
+        }
+        response = client.post(
+            f'{path}/reviews',
+            headers={**headers, 'Idempotency-Key': str(uuid4())},
+            json=body,
+        )
+        assert response.status_code == HTTPStatus.ACCEPTED, response.text
+        run_id = response.json()['id']
+        status_path = f'/portal/workspaces/{workspace}/reviews/{run_id}/status'
+        queued = client.get(status_path)
+        assert queued.status_code == HTTPStatus.OK
+        assert queued.headers['Cache-Control'] == 'private, no-store'
+        assert 'Na fila' in queued.text
+        _run(_verify_heartbeat(dsn, run_id, entered, release))
+        assert 'Concluída' in client.get(status_path).text
+        result = client.get(f'{path}/reviews/{run_id}').json()
+        assert result['mode'] == 'full'
+        assert result['provider_attempts'] == len(calls) == 1
+        outcome = result['result']
+        assert outcome['coverage'] == 'compliant'
+        assert [row['title'] for row in outcome['rule_results']] == [
+            'Versão vigente'
+        ]
+        assert outcome['rule_results'][0]['route'] == 'direct'
+        assert (
+            outcome['not_evaluated_rules'][0]['reason'] == 'lower_precedence'
+        )
+        assert len(outcome['scope']['included']) == 1
+
+
+async def _verify_heartbeat(dsn, run_id, entered, release):
+    settings = Settings(worker_heartbeat_interval_seconds=1)
+    running = asyncio.create_task(worker.run_worker(settings))
+    try:
+        async with (
+            asyncio.timeout(15),
+            await psycopg.AsyncConnection.connect(dsn, autocommit=True) as db,
+        ):
+            await entered.wait()
+
+            async def heartbeat():
+                cursor = await db.execute(
+                    """
+                    SELECT w.last_heartbeat
+                    FROM cae_queue.procrastinate_workers w
+                    JOIN cae_queue.procrastinate_jobs j ON j.worker_id = w.id
+                    JOIN cae_domain.focal_runs r ON r.job_id = j.id
+                    WHERE r.id = %s AND j.status = 'doing'
+                    """,
+                    (run_id,),
+                )
+                row = await cursor.fetchone()
+                assert row is not None
+                return row[0]
+
+            initial = await heartbeat()
+            while await heartbeat() <= initial:
+                await asyncio.sleep(0.1)
+            release.set()
+            while True:
+                cursor = await db.execute(
+                    'SELECT result IS NOT NULL FROM cae_domain.focal_runs '
+                    'WHERE id = %s',
+                    (run_id,),
+                )
+                if (await cursor.fetchone())[0]:
+                    break
+                await asyncio.sleep(0.1)
+    finally:
+        release.set()
+        running.cancel()
+        with suppress(asyncio.CancelledError):
+            await running
+
+
+def _publish_full_test_rules(client, path, headers, publisher):
+    ids = []
+    for priority, title in enumerate(['Versão anterior', 'Versão vigente']):
+        proposal = client.post(
+            f'{path}/policies',
+            headers=headers,
+            json={
+                'title': title,
+                'instruction': 'Verificar o prazo.',
+                'source_text': POLICY,
+                'valid_from': '2026-01-01',
+                'rule_key': 'prazo',
+                'precedence': priority,
+            },
+        )
+        assert proposal.status_code == HTTPStatus.CREATED, proposal.text
+        ids.append(proposal.json()['id'])
+    publisher_headers = _login(client, publisher)
+    for policy_id in ids:
+        assert client.post(
+            f'/api/v1/policy-publication/{policy_id}/publish',
+            headers=publisher_headers,
+        ).is_success

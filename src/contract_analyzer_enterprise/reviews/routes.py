@@ -12,11 +12,13 @@ from fastapi import (
     Request,
     Response,
 )
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field, StringConstraints
 
 from .. import workspaces
 from ..identity import require_mutation_user, require_user
 from . import focal
+from .rule_checks import Checks
 
 
 def _private(response: Response) -> None:
@@ -37,8 +39,9 @@ PolicyText = Annotated[
 
 class ReviewInput(BaseModel):
     inspection_id: UUID
-    policy_id: UUID
-    units: list[UnitId] = Field(min_length=1, max_length=9)
+    policy_id: UUID | None = None
+    units: list[UnitId | None] = Field(default_factory=list, max_length=9)
+    mode: Literal['focal', 'full'] | None = None
     authorized_for_gemini: Literal[True]
 
 
@@ -51,6 +54,24 @@ class PolicyInput(BaseModel):
     source_text: PolicyText
     valid_from: date
     valid_until: date | None = None
+    rule_key: (
+        Annotated[
+            str, StringConstraints(pattern=r'^[a-z0-9][a-z0-9_-]{0,79}$')
+        ]
+        | None
+    ) = None
+    precedence: int = Field(default=0, ge=0, le=1000)
+    applicable_term: (
+        Annotated[
+            str,
+            StringConstraints(
+                strip_whitespace=True, min_length=1, max_length=200
+            ),
+        ]
+        | None
+    ) = None
+    decision_authority: Literal['revisor', 'responsavel'] = 'revisor'
+    check: Checks | None = None
 
 
 @router.post('/workspaces/{workspace_id}/reviews', status_code=202)
@@ -73,7 +94,9 @@ async def start_review(
                 body.policy_id,
                 idempotency_key,
                 tuple(body.units),
+                body.mode,
             ),
+            model_id=state.settings.gemini_model,
         )
     except workspaces.WorkspaceNotFound as error:
         raise HTTPException(
@@ -89,11 +112,12 @@ async def list_reviews(request: Request, workspace_id: UUID, user: Reader):
     async with request.app.state.pool.connection() as connection:
         cursor = await connection.execute(
             """
-            SELECT r.id, i.version, p.title, r.created_at
+            SELECT r.id, i.version, coalesce(p.title, 'Revisão completa')
+                   AS title, r.created_at, r.snapshot->>'mode' AS mode
             FROM cae_domain.focal_runs r
             JOIN cae_domain.inspections i ON i.id = r.inspection_id
             JOIN cae_domain.workspaces w ON w.id = i.workspace_id
-            JOIN cae_domain.focal_policies p ON p.id = r.policy_id
+            LEFT JOIN cae_domain.focal_policies p ON p.id = r.policy_id
             WHERE w.id = %s AND w.owner_id = %s
             ORDER BY r.created_at DESC, r.id LIMIT 50
             """,
@@ -127,9 +151,10 @@ async def draft_policy(
             """
             INSERT INTO cae_domain.focal_policies (
                 id, workspace_id, author_id, title, instruction, source_text,
-                valid_from, valid_until
+                valid_from, valid_until, rule_key, precedence,
+                applicable_term, decision_authority, check_definition
             )
-            SELECT %s, w.id, w.owner_id, %s, %s, %s, %s, %s
+            SELECT %s, w.id, w.owner_id, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
             FROM cae_domain.workspaces w WHERE w.id = %s AND w.owner_id = %s
             RETURNING id
             """,
@@ -140,6 +165,13 @@ async def draft_policy(
                 body.source_text,
                 body.valid_from,
                 body.valid_until,
+                body.rule_key,
+                body.precedence,
+                body.applicable_term,
+                body.decision_authority,
+                Jsonb(body.check.model_dump(mode='json'))
+                if body.check
+                else None,
                 workspace_id,
                 user,
             ),
@@ -185,7 +217,9 @@ async def publication(request: Request, user: Reader):
         cursor = await connection.execute(
             """
             SELECT p.id, p.title, p.instruction, p.source_text, p.valid_from,
-                   p.valid_until, p.published_at, w.name AS workspace
+                   p.valid_until, p.published_at, w.name AS workspace,
+                   p.rule_key, p.precedence, p.decision_authority,
+                   p.applicable_term, p.check_definition
             FROM cae_domain.focal_policies p
             JOIN cae_domain.workspaces w ON w.id = p.workspace_id
             WHERE p.withdrawn_at IS NULL AND p.author_id <> %s

@@ -3,8 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true,"historyEnabled":false,"includeIndicatorStyles":false}'>
   <title>Revisão contratual · Campos Labs</title>
   <link rel="stylesheet" href="{{ url_for('portal-assets', path='portal.css').path }}">
+  <script defer src="{{ url_for('portal-assets', path='vendor/htmx-2.0.11.min.js').path }}" integrity="sha384-2OatzQy1H+Zd/IIrjr1TcuDGqLXeHhbooAyJY1KdQMKnr4LZ22k31GBLdYKHmVjg"></script>
   <script defer src="{{ url_for('portal-assets', path='portal.js').path }}"></script>
 </head>
 <body>
@@ -53,17 +55,33 @@
               <label>Texto da fonte <textarea name="source_text" maxlength="3500" required></textarea></label>
               <label>Vigente a partir de <input name="valid_from" type="date" required></label>
               <label>Fim exclusivo da vigência <input name="valid_until" type="date"></label>
+              <details>
+                <summary>Aplicabilidade e alçada</summary>
+                <label>Chave da regra <input name="rule_key" pattern="[a-z0-9][a-z0-9_\-]{0,79}"></label>
+                <label>Precedência <input name="precedence" type="number" min="0" max="1000" step="1" value="0"></label>
+                <label>Termo exigido no recorte <input name="applicable_term" maxlength="200"></label>
+                <label>Encaminhar divergências para <select name="decision_authority">
+                  <option value="revisor">Revisor</option>
+                  <option value="responsavel">Responsável</option>
+                </select></label>
+              </details>
               <button>Enviar para publicação</button>
             </form>
           </details>
           <p id="policy-status"></p>
         </section>
         <section id="review-section" hidden>
-          <h2>Revisão focal</h2>
+          <h2>Solicitar revisão</h2>
           <form id="review">
-            <label>Regra publicada <select id="policy" required></select></label>
-            <div id="unit-selects"></div>
-            <label class="confirmation"><input name="approved" type="checkbox" required> Autorizo enviar os trechos e a fonte selecionados ao Gemini.</label>
+            <label>Modo <select id="mode">
+              <option value="focal">FOCAL · trechos e suas remissões</option>
+              <option value="full">FULL · todos os documentos e regras aplicáveis</option>
+            </select></label>
+            <div id="focal-selection">
+              <label>Regra publicada <select id="policy" required></select></label>
+              <div id="unit-selects"></div>
+            </div>
+            <label class="confirmation"><input name="approved" type="checkbox" required> Autorizo o envio ao Gemini dos documentos e fontes no escopo deste modo.</label>
             <button>Solicitar revisão</button>
           </form>
         </section>

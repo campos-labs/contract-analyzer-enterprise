@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     storage_root: Path = Path('.cae-data')
     session_cookie_secure: bool = True
     gemini_api_key: SecretStr | None = Field(default=None, repr=False)
+    gemini_model: Literal['gemini-4-hydrogen', 'gemini-4-carbon'] = (
+        'gemini-4-hydrogen'
+    )
     review_publisher_username: str | None = None
 
     session_duration_seconds: int = Field(default=8 * 3600, gt=0)

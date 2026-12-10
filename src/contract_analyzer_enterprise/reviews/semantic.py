@@ -175,6 +175,20 @@ def _unique_start(text: str, quote: str) -> int:
     return start
 
 
+def request_size(
+    rule: FocalRule,
+    documents: tuple[ScopedDocument, ...],
+    sources: tuple[SourceSnapshot, ...],
+) -> int:
+    prompt = _prompt(
+        rule,
+        _scope_texts(documents),
+        {source.reference: source for source in sources},
+    )
+    schema = json.dumps(_Assessment.model_json_schema())
+    return len(prompt.encode()) + len(schema.encode())
+
+
 def _resolve_quote(quote: _Quote, documents, texts) -> Evidence:
     text = texts[quote.document, quote.unit]
     start = _unique_start(text, quote.text)
