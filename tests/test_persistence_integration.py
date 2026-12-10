@@ -1222,21 +1222,13 @@ def test_full_review_freezes_rules_and_checks_real_postgres_checkpoint(
             'inspection_id': upload.json()['command_id'],
             'authorized_for_gemini': True,
         }
-        response = client.post(
-            f'{path}/reviews',
-            headers={**headers, 'Idempotency-Key': str(uuid4())},
-            json=body,
+
+        def drive_worker(run_id):
+            _run(_verify_heartbeat(dsn, run_id, entered, release))
+
+        result = _verify_review_status(
+            client, path, headers, body, drive_worker
         )
-        assert response.status_code == HTTPStatus.ACCEPTED, response.text
-        run_id = response.json()['id']
-        status_path = f'/portal/workspaces/{workspace}/reviews/{run_id}/status'
-        queued = client.get(status_path)
-        assert queued.status_code == HTTPStatus.OK
-        assert queued.headers['Cache-Control'] == 'private, no-store'
-        assert 'Na fila' in queued.text
-        _run(_verify_heartbeat(dsn, run_id, entered, release))
-        assert 'Concluída' in client.get(status_path).text
-        result = client.get(f'{path}/reviews/{run_id}').json()
         assert result['mode'] == 'full'
         assert result['provider_attempts'] == len(calls) == 1
         outcome = result['result']
@@ -1249,6 +1241,25 @@ def test_full_review_freezes_rules_and_checks_real_postgres_checkpoint(
             outcome['not_evaluated_rules'][0]['reason'] == 'lower_precedence'
         )
         assert len(outcome['scope']['included']) == 1
+
+
+def _verify_review_status(client, path, headers, body, drive_worker):
+    response = client.post(
+        f'{path}/reviews',
+        headers={**headers, 'Idempotency-Key': str(uuid4())},
+        json=body,
+    )
+    assert response.status_code == HTTPStatus.ACCEPTED, response.text
+    run_id = response.json()['id']
+    portal_path = path.removeprefix('/api/v1')
+    status_path = f'/portal{portal_path}/reviews/{run_id}/status'
+    queued = client.get(status_path)
+    assert queued.status_code == HTTPStatus.OK
+    assert queued.headers['Cache-Control'] == 'private, no-store'
+    assert 'Na fila' in queued.text
+    drive_worker(run_id)
+    assert 'Concluída' in client.get(status_path).text
+    return client.get(f'{path}/reviews/{run_id}').json()
 
 
 async def _verify_heartbeat(dsn, run_id, entered, release):
