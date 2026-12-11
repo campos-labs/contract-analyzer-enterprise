@@ -6,7 +6,7 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http import HTTPStatus
@@ -28,7 +28,7 @@ from procrastinate.jobs import Status
 from psycopg import sql
 from test_review_semantic import EXCEPTION, PAYMENT, POLICY, make_scope
 
-from contract_analyzer_enterprise import identity, workspaces
+from contract_analyzer_enterprise import identity, worker, workspaces
 from contract_analyzer_enterprise.app import app
 from contract_analyzer_enterprise.database import (
     checkpoint_conninfo,
@@ -866,11 +866,11 @@ def test_login_overrides_renew_expired_bucket(
     next_username = other if limited_bucket == 'address' else username
     address = f'test-{uuid4().hex}'
     with _api_client(address) as configured:
-        before = datetime.now(UTC)
+        before = _database_now(database)
         assert (
             _login_response(configured, username).status_code == HTTPStatus.OK
         )
-        after = datetime.now(UTC)
+        after = _database_now(database)
         key = (
             f'address:{address}'
             if limited_bucket == 'address'
@@ -1167,3 +1167,386 @@ def test_focal_review_journey_with_separate_publisher(
         assert blocked['provider_attempts'] == 0
         assert blocked['result']['coverage'] == 'insufficient_evidence'
         assert len(calls) == 1
+
+
+def test_full_review_freezes_rules_and_checks_real_postgres_checkpoint(
+    dsn, database, monkeypatch, tmp_path
+):
+    owner, publisher = _account(database), _account(database)
+    monkeypatch.setenv('APP_DATABASE_URL', dsn)
+    monkeypatch.setenv('APP_STORAGE_ROOT', str(tmp_path))
+    monkeypatch.setenv('APP_REVIEW_PUBLISHER_USERNAME', publisher)
+    monkeypatch.setenv('APP_GEMINI_API_KEY', 'synthetic-key')
+    calls = []
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def generate(_self, *, prompt, **_options):
+        calls.append(prompt)
+        entered.set()
+        await release.wait()
+        payload = json.loads(prompt.split('\n', 1)[1])
+        reference, source = next(iter(payload['sources'].items()))
+        return GeminiResponse(
+            json.dumps({
+                'outcome': 'compliant',
+                'reason': 'Regra atendida.',
+                'citations': [payload['units'][0]],
+                'sources': [{'source': reference, 'text': source}],
+            }),
+            'controlled',
+            GeminiUsage(input_tokens=200, candidate_tokens=80),
+        )
+
+    monkeypatch.setattr(focal.GeminiAdapter, 'generate', generate)
+    with _api_client() as client:
+        headers = _login(client, owner)
+        workspace = _create(client, headers)
+        path = f'{BASE}/{workspace}'
+        _publish_full_test_rules(client, path, headers, publisher)
+        headers = _login(client, owner)
+        document = tmp_path / 'principal-full.docx'
+        rewrite_body(
+            document, '<w:p><w:r><w:t>Prazo de 30 dias.</w:t></w:r></w:p>'
+        )
+        upload = _upload(
+            client,
+            path,
+            {**headers, 'Idempotency-Key': str(uuid4())},
+            principal=document.read_bytes(),
+        )
+        assert upload.status_code == HTTPStatus.ACCEPTED, upload.text
+        with _worker(dsn, tmp_path) as worker:
+            assert _wait_job(database, workspace, 'succeeded', worker)[3]
+        body = {
+            'mode': 'full',
+            'inspection_id': upload.json()['command_id'],
+            'authorized_for_gemini': True,
+        }
+
+        def drive_worker(run_id):
+            _run(_verify_heartbeat(dsn, run_id, entered, release))
+
+        result = _verify_review_status(
+            client, path, headers, body, drive_worker
+        )
+        assert result['mode'] == 'full'
+        assert result['provider_attempts'] == len(calls) == 1
+        outcome = result['result']
+        assert outcome['coverage'] == 'compliant'
+        assert [row['title'] for row in outcome['rule_results']] == [
+            'Versão vigente'
+        ]
+        assert outcome['rule_results'][0]['route'] == 'direct'
+        assert (
+            outcome['not_evaluated_rules'][0]['reason'] == 'lower_precedence'
+        )
+        assert len(outcome['scope']['included']) == 1
+
+
+def _verify_review_status(client, path, headers, body, drive_worker):
+    response = client.post(
+        f'{path}/reviews',
+        headers={**headers, 'Idempotency-Key': str(uuid4())},
+        json=body,
+    )
+    assert response.status_code == HTTPStatus.ACCEPTED, response.text
+    run_id = response.json()['id']
+    portal_path = path.removeprefix('/api/v1')
+    status_path = f'/portal{portal_path}/reviews/{run_id}/status'
+    queued = client.get(status_path)
+    assert queued.status_code == HTTPStatus.OK
+    assert queued.headers['Cache-Control'] == 'private, no-store'
+    assert 'Na fila' in queued.text
+    drive_worker(run_id)
+    assert 'Concluída' in client.get(status_path).text
+    return client.get(f'{path}/reviews/{run_id}').json()
+
+
+async def _verify_heartbeat(dsn, run_id, entered, release):
+    settings = Settings(worker_heartbeat_interval_seconds=1)
+    running = asyncio.create_task(worker.run_worker(settings))
+    try:
+        async with (
+            asyncio.timeout(15),
+            await psycopg.AsyncConnection.connect(dsn, autocommit=True) as db,
+        ):
+            await entered.wait()
+
+            async def heartbeat():
+                cursor = await db.execute(
+                    """
+                    SELECT w.last_heartbeat
+                    FROM cae_queue.procrastinate_workers w
+                    JOIN cae_queue.procrastinate_jobs j ON j.worker_id = w.id
+                    JOIN cae_domain.focal_runs r ON r.job_id = j.id
+                    WHERE r.id = %s AND j.status = 'doing'
+                    """,
+                    (run_id,),
+                )
+                row = await cursor.fetchone()
+                assert row is not None
+                return row[0]
+
+            initial = await heartbeat()
+            while await heartbeat() <= initial:
+                await asyncio.sleep(0.1)
+            release.set()
+            while True:
+                cursor = await db.execute(
+                    'SELECT result IS NOT NULL FROM cae_domain.focal_runs '
+                    'WHERE id = %s',
+                    (run_id,),
+                )
+                if (await cursor.fetchone())[0]:
+                    break
+                await asyncio.sleep(0.1)
+    finally:
+        release.set()
+        running.cancel()
+        with suppress(asyncio.CancelledError):
+            await running
+
+
+def _publish_full_test_rules(client, path, headers, publisher):
+    ids = []
+    for priority, title in enumerate(['Versão anterior', 'Versão vigente']):
+        proposal = client.post(
+            f'{path}/policies',
+            headers=headers,
+            json={
+                'title': title,
+                'instruction': 'Verificar o prazo.',
+                'source_text': POLICY,
+                'valid_from': '2026-01-01',
+                'rule_key': 'prazo',
+                'precedence': priority,
+            },
+        )
+        assert proposal.status_code == HTTPStatus.CREATED, proposal.text
+        ids.append(proposal.json()['id'])
+    publisher_headers = _login(client, publisher)
+    for policy_id in ids:
+        assert client.post(
+            f'/api/v1/policy-publication/{policy_id}/publish',
+            headers=publisher_headers,
+        ).is_success
+
+
+_HIERARCHICAL_CLAUSE = (
+    'O pagamento do Serviço A vence em 45 dias, conforme Anexo I §2.'
+)
+_HIERARCHICAL_EXCEPTION = (
+    '§2. O prazo de 45 dias é permitido para o Serviço A.'
+)
+_HIERARCHICAL_EVIDENCE = (_HIERARCHICAL_CLAUSE, _HIERARCHICAL_EXCEPTION)
+_INTERRUPTED_CONSOLIDATION = 'Consolidação interrompida após a reserva.'
+
+
+def _hierarchical_documents(directory):
+    principal = directory / 'principal-hierarquia.docx'
+    annex = directory / 'anexo-hierarquia.docx'
+    primary_padding = 'Expediente de arquivamento. ' * 360
+    annex_padding = 'Nota de formatação do índice. ' * 350
+    rewrite_body(
+        principal,
+        f'<w:p><w:r><w:t>{_HIERARCHICAL_CLAUSE}</w:t></w:r></w:p>'
+        f'<w:p><w:r><w:t>{primary_padding}</w:t></w:r></w:p>',
+    )
+    rewrite_body(
+        annex,
+        f'<w:p><w:r><w:t>{annex_padding}</w:t></w:r></w:p>'
+        f'<w:p><w:r><w:t>{_HIERARCHICAL_EXCEPTION}</w:t></w:r></w:p>',
+    )
+    return principal.read_bytes(), annex.read_bytes()
+
+
+def _controlled_hierarchical_provider(prompts):
+    interrupted = False
+
+    async def generate(_self, *, prompt, **_options):
+        nonlocal interrupted
+        payload = json.loads(prompt.split('\n', 1)[1])
+        units = payload['units']
+        prompts.append([unit['text'] for unit in units])
+        citations = [
+            unit for unit in units if unit['text'] in _HIERARCHICAL_EVIDENCE
+        ]
+        # O provedor de teste só conclui quando recebe os dois originais.
+        global_stage = len(citations) == len(_HIERARCHICAL_EVIDENCE)
+        if global_stage and not interrupted:
+            interrupted = True
+            raise RuntimeError(_INTERRUPTED_CONSOLIDATION)
+        source, exact_text = next(iter(payload['sources'].items()))
+        return GeminiResponse(
+            json.dumps({
+                'outcome': 'compliant'
+                if global_stage
+                else 'insufficient_evidence',
+                'reason': 'A exceção autoriza os 45 dias.'
+                if global_stage
+                else 'Falta o outro documento neste bloco.',
+                'citations': citations,
+                'sources': [{'source': source, 'text': exact_text}],
+            }),
+            'controlled',
+            GeminiUsage(input_tokens=200, candidate_tokens=80),
+        )
+
+    return generate
+
+
+async def _hierarchy_checkpoint(dsn, run_id, job, policy_id):
+    thread = ':'.join(
+        map(str, (run_id, job.worker_id, job.attempts, policy_id))
+    )
+    async with AsyncPostgresSaver.from_conn_string(
+        checkpoint_conninfo(dsn)
+    ) as saver:
+        saved = await saver.aget_tuple({'configurable': {'thread_id': thread}})
+    assert saved is not None
+    return saved.checkpoint['channel_values']
+
+
+async def _resume_full_review(dsn, run_id, policy_id):
+    settings = Settings()
+    queue = queue_app(dsn, settings)
+    manager = InspectionJobManager(queue.connector, settings)
+    async with open_pool(dsn, settings) as pool, queue.open_async():
+        first_worker = await manager.register_worker()
+        first = await manager.fetch_job([INSPECTION_QUEUE], first_worker)
+        assert first.task_kwargs == {'run_id': run_id}
+        with pytest.raises(RuntimeError, match=_INTERRUPTED_CONSOLIDATION):
+            await focal.process(
+                pool,
+                settings,
+                UUID(run_id),
+                focal.Attempt(first.id, first_worker, first.attempts),
+            )
+        first_state = await _hierarchy_checkpoint(
+            dsn, run_id, first, policy_id
+        )
+        assert first_state['done'] == len(_HIERARCHICAL_EVIDENCE)
+        assert len(first_state['cited']) == len(_HIERARCHICAL_EVIDENCE)
+        assert 'result' not in first_state
+        await manager.retry_job(first)
+        await manager.unregister_worker(first_worker)
+
+        next_worker = await manager.register_worker()
+        async with asyncio.timeout(5):
+            while not (
+                resumed := await manager.fetch_job(
+                    [INSPECTION_QUEUE], next_worker
+                )
+            ):
+                await asyncio.sleep(0.01)
+        assert resumed.id == first.id
+        assert resumed.attempts == first.attempts + 1
+        await focal.process(
+            pool,
+            settings,
+            UUID(run_id),
+            focal.Attempt(resumed.id, next_worker, resumed.attempts),
+        )
+        await manager.finish_job(resumed, Status.SUCCEEDED, False)
+        await manager.unregister_worker(next_worker)
+        return await _hierarchy_checkpoint(dsn, run_id, resumed, policy_id)
+
+
+def _start_hierarchical_review(client, path, headers, inspection_id):
+    response = client.post(
+        f'{path}/reviews',
+        headers={**headers, 'Idempotency-Key': str(uuid4())},
+        json={
+            'mode': 'full',
+            'inspection_id': inspection_id,
+            'authorized_for_gemini': True,
+        },
+    )
+    assert response.status_code == HTTPStatus.ACCEPTED, response.text
+    return response.json()['id']
+
+
+def _assert_resumed_review(review, checkpoint, prompts):
+    principal, annex, interrupted, resumed = prompts
+    assert _HIERARCHICAL_CLAUSE in principal
+    assert _HIERARCHICAL_EXCEPTION not in principal
+    assert _HIERARCHICAL_EXCEPTION in annex
+    assert _HIERARCHICAL_CLAUSE not in annex
+    assert (
+        interrupted
+        == resumed
+        == [_HIERARCHICAL_CLAUSE, _HIERARCHICAL_EXCEPTION]
+    )
+    assert review['status'] == 'complete'
+    assert review['provider_attempts'] == len(prompts)
+    assert review['result']['coverage'] == 'compliant'
+    rule = review['result']['rule_results'][0]
+    assert rule['route'] == 'hierarchical'
+    assert rule['blocks'] == len((principal, annex))
+    assert [
+        citation['anchor']['text'] for citation in rule['evidence']
+    ] == resumed
+    assert rule['original_units_in_consolidation'] == [
+        [citation['document_reference'], citation['anchor']['unit_id']]
+        for citation in rule['evidence']
+    ]
+    assert rule['proposal'] is None
+    assert checkpoint['result']['coverage'] == rule['coverage']
+    assert (
+        json.loads(json.dumps(checkpoint['result']['evidence']))
+        == (rule['evidence'])
+    )
+    assert [
+        (call['stage'].split(':')[-1], call['job_attempt'], call['completed'])
+        for call in review['calls']
+    ] == [
+        ('block-0', 0, True),
+        ('block-1', 0, True),
+        ('global', 0, False),
+        ('global', 1, True),
+    ]
+
+
+def test_full_hierarchy_resumes_with_postgres_and_original_citations(
+    dsn, database, monkeypatch, tmp_path
+):
+    owner, publisher = _account(database), _account(database)
+    monkeypatch.setenv('APP_DATABASE_URL', dsn)
+    monkeypatch.setenv('APP_STORAGE_ROOT', str(tmp_path))
+    monkeypatch.setenv('APP_REVIEW_PUBLISHER_USERNAME', publisher)
+    monkeypatch.setenv('APP_GEMINI_API_KEY', 'synthetic-key')
+    monkeypatch.setenv('APP_REVIEW_INPUT_BYTE_LIMIT', '18000')
+    prompts = []
+    monkeypatch.setattr(
+        focal.GeminiAdapter,
+        'generate',
+        _controlled_hierarchical_provider(prompts),
+    )
+    with _api_client() as client:
+        headers = _login(client, owner)
+        workspace = _create(client, headers)
+        path = f'{BASE}/{workspace}'
+        policy_id = _draft_payment_rule(client, path, headers)
+        publication = f'/api/v1/policy-publication/{policy_id}'
+        assert client.post(
+            f'{publication}/publish', headers=_login(client, publisher)
+        ).is_success
+        headers = _login(client, owner)
+        principal, annex = _hierarchical_documents(tmp_path)
+        upload = _upload(
+            client,
+            path,
+            {**headers, 'Idempotency-Key': str(uuid4())},
+            principal=principal,
+            attachment=annex,
+        )
+        assert upload.status_code == HTTPStatus.ACCEPTED, upload.text
+        with _worker(dsn, tmp_path) as inspecting:
+            assert _wait_job(database, workspace, 'succeeded', inspecting)[3]
+        run_id = _start_hierarchical_review(
+            client, path, headers, upload.json()['command_id']
+        )
+        checkpoint = _run(_resume_full_review(dsn, run_id, policy_id))
+        response = client.get(f'{path}/reviews/{run_id}')
+        assert response.status_code == HTTPStatus.OK, response.text
+        _assert_resumed_review(response.json(), checkpoint, prompts)

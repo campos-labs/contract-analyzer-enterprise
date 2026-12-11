@@ -6,6 +6,7 @@ const states = {
   complete: 'Concluída', compliant: 'Conforme', finding: 'Divergência',
   insufficient_evidence: 'Evidência insuficiente', invalid_response: 'Resposta inválida',
   unavailable: 'Avaliação indisponível',
+  partial: 'Cobertura parcial', not_applicable: 'Regra não aplicável',
 };
 const state = {session: null, workspace: null, inspection: null, generation: 0, reviewGeneration: 0};
 const notice = (value) => { $('notice').textContent = value; };
@@ -69,6 +70,14 @@ async function loadPublication() {
     append(card, 'p', row.instruction);
     append(card, 'blockquote', row.source_text);
     append(card, 'p', 'Vigência: ' + row.valid_from + (row.valid_until ? ' até ' + row.valid_until : ' em diante'));
+    if (row.rule_key) append(card, 'p', row.rule_key + ' · precedência ' + row.precedence);
+    if (row.applicable_term) append(card, 'p', 'Termo exigido · ' + row.applicable_term);
+    append(card, 'p', 'Alçada · ' + row.decision_authority);
+    if (row.check_definition) {
+      const check = append(card, 'details', '');
+      append(check, 'summary', 'Verificação determinística');
+      append(check, 'pre', JSON.stringify(row.check_definition, null, 2));
+    }
     const action = row.published_at ? 'withdraw' : 'publish';
     const button = append(card, 'button', row.published_at ? 'Retirar fonte' : 'Publicar regra');
     button.addEventListener('click', async () => {
@@ -130,27 +139,61 @@ function showScope(documents) {
   documents.forEach(({document}, index) => {
     const label = append(parent, 'label', index === 0 ? 'Trecho do principal' : 'Trecho do anexo ' + index);
     const select = append(label, 'select', '');
-    select.required = true;
+    select.required = index === 0;
+    if (index !== 0) option(select, '', 'Incluir quando citado por uma remissão');
     for (const unit of document.units) {
       const view = unit.proposed_view;
       if (view?.complete && view.text.trim()) option(select, unit.id, view.text.slice(0, 240));
     }
   });
   $('review-section').hidden = false;
+  updateMode();
 }
 
-async function poll(path, generation, render, reviewGeneration) {
+function updateMode() {
+  const full = $('mode').value === 'full';
+  $('focal-selection').hidden = full;
+  for (const input of $('focal-selection').querySelectorAll('select')) {
+    input.disabled = full;
+  }
+}
+
+async function poll(path, generation, render, reviewGeneration, read = api) {
   const current = () => state.generation === generation &&
     (reviewGeneration === undefined || state.reviewGeneration === reviewGeneration);
   if (!current()) return;
-  const row = await api(path);
+  const row = await read(path);
   if (!current()) return;
   render(row);
   if (row.status === 'queued' || row.status === 'running') {
-    window.setTimeout(() => poll(path, generation, render, reviewGeneration).catch((error) => {
+    window.setTimeout(() => poll(path, generation, render, reviewGeneration, read).catch((error) => {
       if (current()) notice(error.message);
     }), 1800);
   }
+}
+
+function watchReview(path, generation, reviewGeneration) {
+  if (state.generation !== generation || state.reviewGeneration !== reviewGeneration) return;
+  if (!window.htmx) return poll(path, generation, showReview, reviewGeneration);
+  const parent = $('result');
+  parent.replaceChildren();
+  parent.hidden = false;
+  const panel = append(parent, 'div', 'Buscando o estado da revisão.');
+  panel.addEventListener('htmx:responseError', () => panel.replaceChildren());
+
+  async function readStatus() {
+    await window.htmx.ajax('GET', '/portal' + path + '/status', {
+      source: panel, target: panel, swap: 'innerHTML',
+    });
+    const status = panel.firstElementChild?.dataset.reviewStatus;
+    if (!status) throw new Error('Não foi possível consultar o estado da revisão.');
+    if (status === 'queued' || status === 'running') return {status};
+    return api(path);
+  }
+
+  return poll(path, generation, (row) => {
+    if ('result' in row) showReview(row);
+  }, reviewGeneration, readStatus);
 }
 
 function showReview(row) {
@@ -162,6 +205,54 @@ function showReview(row) {
   append(parent, 'p', 'Revisão ' + row.version + ' · ' + row.provider_attempts + ' tentativa(s) do modelo');
   if (row.version !== state.workspace.current_version) append(parent, 'p', 'Resultado de uma versão anterior.');
   if (!outcome) return;
+  if (outcome.scope) {
+    const {selected, included, not_evaluated, dependencies, limitations} = outcome.scope;
+    append(parent, 'p', row.mode.toUpperCase() + ' · ' + selected.length + ' selecionados · ' + included.length + ' no escopo · ' + not_evaluated.length + ' fora da avaliação');
+    const summary = append(parent, 'details', '');
+    append(summary, 'summary', 'Trechos no escopo e fora da avaliação');
+    showUnits(summary, row.documents, included, 'No escopo');
+    showUnits(summary, row.documents, not_evaluated, 'Fora da avaliação');
+    for (const link of dependencies) {
+      append(parent, 'p', link.reference + (link.target ? ' → ' + link.target[1] : ' · destino incerto'));
+    }
+    for (const limitation of limitations) append(parent, 'p', limitation);
+  }
+  const rules = outcome.rule_results;
+  if (!rules) { showOutcome(parent, row, outcome); return; }
+  for (const rule of rules) {
+    const card = append(parent, 'section', '');
+    append(card, 'h4', rule.title + ' · ' + states[rule.coverage]);
+    if (rule.route) append(card, 'p', rule.route === 'direct' ? 'Rota direta' : 'Rota hierárquica');
+    if (rule.blocks) {
+      append(card, 'p', rule.blocks + ' blocos revisados · ' + rule.original_units_in_consolidation.length + ' trechos originais na consolidação');
+    }
+    showOutcome(card, row, rule);
+  }
+  const excluded = {
+    outside_validity: 'fora da vigência', lower_precedence: 'versão de menor precedência',
+    precedence_conflict: 'conflito de precedência',
+  };
+  for (const rule of outcome.not_evaluated_rules || []) {
+    append(parent, 'p', rule.title + ' · ' + excluded[rule.reason]);
+  }
+}
+
+function showUnits(parent, documents, units, title) {
+  if (!units.length) return;
+  append(parent, 'h4', title);
+  const grouped = new Map();
+  for (const [document, unit] of units) {
+    if (!grouped.has(document)) grouped.set(document, []);
+    grouped.get(document).push(unit);
+  }
+  for (const [document, entries] of grouped) {
+    const {position} = documents.find(({id}) => id === document);
+    const label = position === 0 ? 'Principal' : 'Anexo ' + position;
+    append(parent, 'p', label + ' · ' + entries.join(', '));
+  }
+}
+
+function showOutcome(parent, row, outcome) {
   append(parent, 'p', outcome.reason);
   for (const citation of outcome.evidence || []) {
     const number = row.documents.find((document) => document.id === citation.document_reference).position;
@@ -181,6 +272,15 @@ function showReview(row) {
     append(parent, 'ins', outcome.proposal.after);
   }
   if (outcome.proposal_limitation) append(parent, 'p', outcome.proposal_limitation);
+  if (outcome.decision_authority) {
+    const authority = outcome.decision_authority === 'responsavel' ? 'Responsável' : 'Revisor';
+    append(parent, 'p', authority + ' · ' + outcome.decision_reason);
+  }
+  if (outcome.deterministic) {
+    const details = append(parent, 'details', '');
+    append(details, 'summary', 'Cálculo ou verificação cadastral');
+    append(details, 'pre', JSON.stringify(outcome.deterministic, null, 2));
+  }
 }
 
 async function loadHistory(root, generation, selected) {
@@ -225,7 +325,10 @@ submit('upload', async (data, form) => {
 submit('draft', async (data, form) => {
   const id = state.workspace.id;
   const policy = Object.fromEntries(data);
-  if (!policy.valid_until) delete policy.valid_until;
+  for (const key of ['valid_until', 'rule_key', 'applicable_term']) {
+    if (!policy[key]) delete policy[key];
+  }
+  policy.precedence = Number(policy.precedence || '0');
   await api(workspacePath() + '/policies', {method: 'POST', data: policy});
   form.reset();
   if (state.workspace?.id === id) await loadWorkspace(id);
@@ -235,23 +338,29 @@ submit('review', async (data, form) => {
   const selectedReview = ++state.reviewGeneration;
   const root = workspacePath();
   const path = root + '/reviews';
-  const review = await api(path, {method: 'POST', key: crypto.randomUUID(), data: {
-    inspection_id: state.inspection.command_id, policy_id: $('policy').value,
-    units: Array.from($('unit-selects').querySelectorAll('select'), (select) => select.value),
+  const mode = $('mode').value;
+  const body = {
+    inspection_id: state.inspection.command_id, mode,
     authorized_for_gemini: data.has('approved'),
-  }});
+  };
+  if (mode === 'focal') {
+    body.policy_id = $('policy').value;
+    body.units = Array.from($('unit-selects').querySelectorAll('select'), (select) => select.value || null);
+  }
+  const review = await api(path, {method: 'POST', key: crypto.randomUUID(), data: body});
   if (generation !== state.generation || selectedReview !== state.reviewGeneration) return;
   form.elements.approved.checked = false;
   await loadHistory(root, generation, review.id);
-  await poll(path + '/' + review.id, generation, showReview, selectedReview);
+  await watchReview(path + '/' + review.id, generation, selectedReview);
 });
 
 $('workspace').addEventListener('change', () => loadWorkspace($('workspace').value).catch((error) => notice(error.message)));
+$('mode').addEventListener('change', updateMode);
 $('review-picker').addEventListener('change', () => {
   const id = $('review-picker').value;
   const selectedReview = ++state.reviewGeneration;
   $('result').hidden = true;
-  if (id) poll(workspacePath() + '/reviews/' + id, state.generation, showReview, selectedReview).catch((error) => notice(error.message));
+  if (id) watchReview(workspacePath() + '/reviews/' + id, state.generation, selectedReview).catch((error) => notice(error.message));
 });
 $('logout').addEventListener('click', async () => {
   try { await api('/auth/logout', {method: 'POST'}); location.reload(); }

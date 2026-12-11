@@ -179,11 +179,16 @@ Para encerrar a pilha e continuar com os mesmos volumes na próxima execução:
 docker compose down
 ```
 
-### Portal de revisão focal
+### Portal de revisão contratual
 
 Configure `APP_REVIEW_PUBLISHER_USERNAME` com o nome da conta que pode
 publicar e retirar regras. Forneça `APP_GEMINI_API_KEY` ao worker para
-habilitar o Hydrogen. Use apenas documentos autorizados para envio ao
+habilitar o Gemini. `APP_GEMINI_MODEL` seleciona o modelo congelado nas
+novas execuções. O padrão é `gemini-4-hydrogen`, com `gemini-4-neon` e
+`gemini-4-carbon` disponíveis para avaliação. `APP_REVIEW_INPUT_BYTE_LIMIT`
+limita o contexto por etapa (3.000–18.000 bytes) e `APP_REVIEW_MAX_CALLS`
+limita as tentativas por revisão (1–18). O padrão usa os limites superiores.
+Use apenas documentos autorizados para envio ao
 provider. Para uma demonstração, prefira DOCX sintéticos.
 
 1. Crie as contas `revisor` e `publicador` com o comando
@@ -192,14 +197,24 @@ provider. Para uma demonstração, prefira DOCX sintéticos.
 2. Como revisor, crie um workspace, envie o principal e o anexo e salve
    o rascunho com instrução, texto da fonte e vigência.
 3. Em outra sessão do navegador, entre como publicador e publique a
-   versão. Volte ao workspace, selecione um trecho de cada documento e
-   solicite a análise FOCAL.
+   versão. Volte ao workspace e escolha **FULL** para avaliar as regras
+   do workspace ou **FOCAL** para selecionar a regra e o trecho inicial.
+   Remissões no formato `Anexo I §2` são expandidas pela posição do
+   anexo e pelo identificador no início da unidade. Destinos incertos
+   ficam registrados como insuficiência.
 4. Em **Resultados de revisão**, abra a execução para consultar a
    conclusão, as citações e uma substituição, quando houver.
 
+Para versões de uma mesma regra, cadastre a mesma chave. A maior
+precedência vigente prevalece. Empates ficam pendentes de resolução. O
+registro de publicação, a janela de vigência e a alçada aparecem na
+avaliação. A API aceita verificações determinísticas estruturadas no campo
+`check` da regra, com alvos exatos no recorte e cadastro homologado.
+
 Para comparar evidências, use um principal sintético com prazo de 45 dias
 para o Serviço A e uma fonte de 30 dias que permita exceções contratuais.
-Crie duas variantes de anexo com a exceção para A ou B. Após a retirada
+Crie duas variantes de anexo com a exceção para A ou B sob a seção
+`§2`. Após a retirada
 da fonte, uma nova execução deve indicar evidência insuficiente e zero
 tentativas do modelo. As execuções anteriores continuam no histórico.
 
