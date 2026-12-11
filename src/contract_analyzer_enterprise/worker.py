@@ -12,11 +12,13 @@ from psycopg_pool import PoolTimeout
 
 from .database import open_pool
 from .jobs import (
+    FOCAL_TASK,
     INSPECTION_QUEUE,
     INSPECTION_TASK,
     InspectionJobManager,
     queue_app,
 )
+from .reviews import focal
 from .settings import Settings
 from .workspaces import process_inspection
 
@@ -74,6 +76,27 @@ async def run_worker(settings: Settings) -> None:
                     UUID(command_id),
                     worker_id=worker_id,
                     attempt=context.job.attempts,
+                )
+            except asyncio.CancelledError:
+                if context.should_abort():
+                    raise JobAborted from None
+                raise
+
+        @app.task(
+            name=FOCAL_TASK,
+            queue=INSPECTION_QUEUE,
+            pass_context=True,
+            retry=_inspection_retry(settings),
+        )
+        async def review(context: JobContext, run_id: str) -> None:
+            job = context.job
+            assert job.worker_id is not None
+            try:
+                await focal.process(
+                    pool,
+                    settings,
+                    UUID(run_id),
+                    focal.Attempt(job.id, job.worker_id, job.attempts),
                 )
             except asyncio.CancelledError:
                 if context.should_abort():

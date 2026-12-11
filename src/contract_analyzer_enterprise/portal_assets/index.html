@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Revisão contratual · Campos Labs</title>
+  <link rel="stylesheet" href="{{ url_for('portal-assets', path='portal.css').path }}">
+  <script defer src="{{ url_for('portal-assets', path='portal.js').path }}"></script>
+</head>
+<body>
+  <header><span>Campos Labs</span><h1>Revisão contratual</h1></header>
+  <main>
+    <p id="notice" role="status" aria-live="polite"></p>
+    <section id="access">
+      <h2>Entrar</h2>
+      <form id="login">
+        <label>Usuário <input name="username" autocomplete="username" required></label>
+        <label>Senha <input name="password" type="password" autocomplete="current-password" required></label>
+        <button>Entrar</button>
+      </form>
+    </section>
+    <div id="portal" hidden>
+      <div class="account"><span id="account"></span><button type="button" id="logout" class="secondary">Sair</button></div>
+      <section id="publisher" hidden>
+        <h2>Publicação de regras</h2>
+        <div id="publication-list"></div>
+      </section>
+      <section>
+        <h2>Workspaces</h2>
+        <label>Abrir workspace <select id="workspace"></select></label>
+        <form id="create">
+          <label>Nome do novo workspace <input name="name" required maxlength="120"></label>
+          <button>Criar workspace</button>
+        </form>
+      </section>
+      <div id="workspace-content" hidden>
+        <section>
+          <h2>Documentos</h2>
+          <form id="upload">
+            <label>Contrato principal <input name="principal" type="file" accept=".docx" required></label>
+            <label>Anexos <input name="anexos" type="file" accept=".docx" multiple></label>
+            <button>Enviar para inspeção</button>
+          </form>
+          <p id="inspection-status" aria-live="polite"></p>
+        </section>
+        <section>
+          <h2>Regra e fonte</h2>
+          <details>
+            <summary>Novo rascunho</summary>
+            <form id="draft">
+              <label>Título <input name="title" maxlength="120" required></label>
+              <label>Instrução de avaliação <textarea name="instruction" maxlength="3500" required></textarea></label>
+              <label>Texto da fonte <textarea name="source_text" maxlength="3500" required></textarea></label>
+              <label>Vigente a partir de <input name="valid_from" type="date" required></label>
+              <label>Fim exclusivo da vigência <input name="valid_until" type="date"></label>
+              <button>Enviar para publicação</button>
+            </form>
+          </details>
+          <p id="policy-status"></p>
+        </section>
+        <section id="review-section" hidden>
+          <h2>Revisão focal</h2>
+          <form id="review">
+            <label>Regra publicada <select id="policy" required></select></label>
+            <div id="unit-selects"></div>
+            <label class="confirmation"><input name="approved" type="checkbox" required> Autorizo enviar os trechos e a fonte selecionados ao Gemini.</label>
+            <button>Solicitar revisão</button>
+          </form>
+        </section>
+        <section id="review-history" hidden>
+          <h2>Resultados de revisão</h2>
+          <label>Abrir resultado <select id="review-picker"></select></label>
+          <article id="result" aria-live="polite" hidden></article>
+        </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

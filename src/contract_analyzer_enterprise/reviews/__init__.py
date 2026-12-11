@@ -1,0 +1,1 @@
+"""Núcleo de revisão contratual."""
