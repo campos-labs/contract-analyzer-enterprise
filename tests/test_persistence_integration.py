@@ -1330,3 +1330,223 @@ def _publish_full_test_rules(client, path, headers, publisher):
             f'/api/v1/policy-publication/{policy_id}/publish',
             headers=publisher_headers,
         ).is_success
+
+
+_HIERARCHICAL_CLAUSE = (
+    'O pagamento do Serviço A vence em 45 dias, conforme Anexo I §2.'
+)
+_HIERARCHICAL_EXCEPTION = (
+    '§2. O prazo de 45 dias é permitido para o Serviço A.'
+)
+_HIERARCHICAL_EVIDENCE = (_HIERARCHICAL_CLAUSE, _HIERARCHICAL_EXCEPTION)
+_INTERRUPTED_CONSOLIDATION = 'Consolidação interrompida após a reserva.'
+
+
+def _hierarchical_documents(directory):
+    principal = directory / 'principal-hierarquia.docx'
+    annex = directory / 'anexo-hierarquia.docx'
+    primary_padding = 'Expediente de arquivamento. ' * 360
+    annex_padding = 'Nota de formatação do índice. ' * 350
+    rewrite_body(
+        principal,
+        f'<w:p><w:r><w:t>{_HIERARCHICAL_CLAUSE}</w:t></w:r></w:p>'
+        f'<w:p><w:r><w:t>{primary_padding}</w:t></w:r></w:p>',
+    )
+    rewrite_body(
+        annex,
+        f'<w:p><w:r><w:t>{annex_padding}</w:t></w:r></w:p>'
+        f'<w:p><w:r><w:t>{_HIERARCHICAL_EXCEPTION}</w:t></w:r></w:p>',
+    )
+    return principal.read_bytes(), annex.read_bytes()
+
+
+def _controlled_hierarchical_provider(prompts):
+    interrupted = False
+
+    async def generate(_self, *, prompt, **_options):
+        nonlocal interrupted
+        payload = json.loads(prompt.split('\n', 1)[1])
+        units = payload['units']
+        prompts.append([unit['text'] for unit in units])
+        citations = [
+            unit for unit in units if unit['text'] in _HIERARCHICAL_EVIDENCE
+        ]
+        # O provedor de teste só conclui quando recebe os dois originais.
+        global_stage = len(citations) == len(_HIERARCHICAL_EVIDENCE)
+        if global_stage and not interrupted:
+            interrupted = True
+            raise RuntimeError(_INTERRUPTED_CONSOLIDATION)
+        source, exact_text = next(iter(payload['sources'].items()))
+        return GeminiResponse(
+            json.dumps({
+                'outcome': 'compliant'
+                if global_stage
+                else 'insufficient_evidence',
+                'reason': 'A exceção autoriza os 45 dias.'
+                if global_stage
+                else 'Falta o outro documento neste bloco.',
+                'citations': citations,
+                'sources': [{'source': source, 'text': exact_text}],
+            }),
+            'controlled',
+            GeminiUsage(input_tokens=200, candidate_tokens=80),
+        )
+
+    return generate
+
+
+async def _hierarchy_checkpoint(dsn, run_id, job, policy_id):
+    thread = ':'.join(
+        map(str, (run_id, job.worker_id, job.attempts, policy_id))
+    )
+    async with AsyncPostgresSaver.from_conn_string(
+        checkpoint_conninfo(dsn)
+    ) as saver:
+        saved = await saver.aget_tuple({'configurable': {'thread_id': thread}})
+    assert saved is not None
+    return saved.checkpoint['channel_values']
+
+
+async def _resume_full_review(dsn, run_id, policy_id):
+    settings = Settings()
+    queue = queue_app(dsn, settings)
+    manager = InspectionJobManager(queue.connector, settings)
+    async with open_pool(dsn, settings) as pool, queue.open_async():
+        first_worker = await manager.register_worker()
+        first = await manager.fetch_job([INSPECTION_QUEUE], first_worker)
+        assert first.task_kwargs == {'run_id': run_id}
+        with pytest.raises(RuntimeError, match=_INTERRUPTED_CONSOLIDATION):
+            await focal.process(
+                pool,
+                settings,
+                UUID(run_id),
+                focal.Attempt(first.id, first_worker, first.attempts),
+            )
+        first_state = await _hierarchy_checkpoint(
+            dsn, run_id, first, policy_id
+        )
+        assert first_state['done'] == len(_HIERARCHICAL_EVIDENCE)
+        assert len(first_state['cited']) == len(_HIERARCHICAL_EVIDENCE)
+        assert 'result' not in first_state
+        await manager.retry_job(first)
+        await manager.unregister_worker(first_worker)
+
+        next_worker = await manager.register_worker()
+        async with asyncio.timeout(5):
+            while not (
+                resumed := await manager.fetch_job(
+                    [INSPECTION_QUEUE], next_worker
+                )
+            ):
+                await asyncio.sleep(0.01)
+        assert resumed.id == first.id
+        assert resumed.attempts == first.attempts + 1
+        await focal.process(
+            pool,
+            settings,
+            UUID(run_id),
+            focal.Attempt(resumed.id, next_worker, resumed.attempts),
+        )
+        await manager.finish_job(resumed, Status.SUCCEEDED, False)
+        await manager.unregister_worker(next_worker)
+        return await _hierarchy_checkpoint(dsn, run_id, resumed, policy_id)
+
+
+def _start_hierarchical_review(client, path, headers, inspection_id):
+    response = client.post(
+        f'{path}/reviews',
+        headers={**headers, 'Idempotency-Key': str(uuid4())},
+        json={
+            'mode': 'full',
+            'inspection_id': inspection_id,
+            'authorized_for_gemini': True,
+        },
+    )
+    assert response.status_code == HTTPStatus.ACCEPTED, response.text
+    return response.json()['id']
+
+
+def _assert_resumed_review(review, checkpoint, prompts):
+    principal, annex, interrupted, resumed = prompts
+    assert _HIERARCHICAL_CLAUSE in principal
+    assert _HIERARCHICAL_EXCEPTION not in principal
+    assert _HIERARCHICAL_EXCEPTION in annex
+    assert _HIERARCHICAL_CLAUSE not in annex
+    assert (
+        interrupted
+        == resumed
+        == [_HIERARCHICAL_CLAUSE, _HIERARCHICAL_EXCEPTION]
+    )
+    assert review['status'] == 'complete'
+    assert review['provider_attempts'] == len(prompts)
+    assert review['result']['coverage'] == 'compliant'
+    rule = review['result']['rule_results'][0]
+    assert rule['route'] == 'hierarchical'
+    assert rule['blocks'] == len((principal, annex))
+    assert [
+        citation['anchor']['text'] for citation in rule['evidence']
+    ] == resumed
+    assert rule['original_units_in_consolidation'] == [
+        [citation['document_reference'], citation['anchor']['unit_id']]
+        for citation in rule['evidence']
+    ]
+    assert rule['proposal'] is None
+    assert checkpoint['result']['coverage'] == rule['coverage']
+    assert (
+        json.loads(json.dumps(checkpoint['result']['evidence']))
+        == (rule['evidence'])
+    )
+    assert [
+        (call['stage'].split(':')[-1], call['job_attempt'], call['completed'])
+        for call in review['calls']
+    ] == [
+        ('block-0', 0, True),
+        ('block-1', 0, True),
+        ('global', 0, False),
+        ('global', 1, True),
+    ]
+
+
+def test_full_hierarchy_resumes_with_postgres_and_original_citations(
+    dsn, database, monkeypatch, tmp_path
+):
+    owner, publisher = _account(database), _account(database)
+    monkeypatch.setenv('APP_DATABASE_URL', dsn)
+    monkeypatch.setenv('APP_STORAGE_ROOT', str(tmp_path))
+    monkeypatch.setenv('APP_REVIEW_PUBLISHER_USERNAME', publisher)
+    monkeypatch.setenv('APP_GEMINI_API_KEY', 'synthetic-key')
+    monkeypatch.setenv('APP_REVIEW_INPUT_BYTE_LIMIT', '18000')
+    prompts = []
+    monkeypatch.setattr(
+        focal.GeminiAdapter,
+        'generate',
+        _controlled_hierarchical_provider(prompts),
+    )
+    with _api_client() as client:
+        headers = _login(client, owner)
+        workspace = _create(client, headers)
+        path = f'{BASE}/{workspace}'
+        policy_id = _draft_payment_rule(client, path, headers)
+        publication = f'/api/v1/policy-publication/{policy_id}'
+        assert client.post(
+            f'{publication}/publish', headers=_login(client, publisher)
+        ).is_success
+        headers = _login(client, owner)
+        principal, annex = _hierarchical_documents(tmp_path)
+        upload = _upload(
+            client,
+            path,
+            {**headers, 'Idempotency-Key': str(uuid4())},
+            principal=principal,
+            attachment=annex,
+        )
+        assert upload.status_code == HTTPStatus.ACCEPTED, upload.text
+        with _worker(dsn, tmp_path) as inspecting:
+            assert _wait_job(database, workspace, 'succeeded', inspecting)[3]
+        run_id = _start_hierarchical_review(
+            client, path, headers, upload.json()['command_id']
+        )
+        checkpoint = _run(_resume_full_review(dsn, run_id, policy_id))
+        response = client.get(f'{path}/reviews/{run_id}')
+        assert response.status_code == HTTPStatus.OK, response.text
+        _assert_resumed_review(response.json(), checkpoint, prompts)

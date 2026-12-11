@@ -184,8 +184,10 @@ docker compose down
 Configure `APP_REVIEW_PUBLISHER_USERNAME` com o nome da conta que pode
 publicar e retirar regras. Forneça `APP_GEMINI_API_KEY` ao worker para
 habilitar o Gemini. `APP_GEMINI_MODEL` seleciona o modelo congelado nas
-novas execuções. O padrão é `gemini-4-hydrogen`, e a avaliação pode usar
-`gemini-4-carbon` com a mesma configuração de contexto e raciocínio.
+novas execuções. O padrão é `gemini-4-hydrogen`, com `gemini-4-neon` e
+`gemini-4-carbon` disponíveis para avaliação. `APP_REVIEW_INPUT_BYTE_LIMIT`
+limita o contexto por etapa (3.000–18.000 bytes) e `APP_REVIEW_MAX_CALLS`
+limita as tentativas por revisão (1–18). O padrão usa os limites superiores.
 Use apenas documentos autorizados para envio ao
 provider. Para uma demonstração, prefira DOCX sintéticos.
 

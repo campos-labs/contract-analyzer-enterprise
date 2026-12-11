@@ -33,7 +33,6 @@ _MODEL = {
     'input_byte_limit': 12_000,
     'prompt_version': PROMPT_VERSION,
 }
-_WORKFLOW_INPUT_BYTES = 18_000
 
 
 class FocalConflict(ValueError):
@@ -59,7 +58,7 @@ class Attempt:
 
 
 async def schedule(
-    pool, queue, command: FocalCommand, *, model_id: str = _MODEL['id']
+    pool, queue, command: FocalCommand, *, settings: Settings
 ) -> UUID:
     if command.mode == 'full':
         if command.units or command.policy_id is not None:
@@ -120,16 +119,18 @@ async def schedule(
                 {**revision, 'id': str(revision['id'])}
                 for revision in revisions
             ],
-            'model': {**_MODEL, 'id': model_id},
+            'model': {**_MODEL, 'id': settings.gemini_model},
             'as_of': datetime.now(UTC).date().isoformat(),
         }
         if command.mode is None:
             snapshot['policy'] = await _policy_snapshot(connection, command)
         else:
-            snapshot['model']['input_byte_limit'] = _WORKFLOW_INPUT_BYTES
+            snapshot['model']['input_byte_limit'] = (
+                settings.review_input_byte_limit
+            )
             snapshot.update(
                 await _workflow_snapshot(
-                    connection, command, snapshot['as_of']
+                    connection, command, snapshot['as_of'], settings
                 )
             )
         run_id = uuid4()
@@ -246,7 +247,7 @@ def _current_rules(
     return selected, excluded
 
 
-async def _workflow_snapshot(connection, command, as_of):
+async def _workflow_snapshot(connection, command, as_of, settings: Settings):
     choice = (
         await _policy_snapshot(connection, command)
         if command.policy_id
@@ -279,14 +280,14 @@ async def _workflow_snapshot(connection, command, as_of):
         'policies': policies,
         'not_evaluated_rules': excluded,
         'budget': {
-            'max_calls': workflow.MAX_STAGES,
-            'max_input_tokens': (_WORKFLOW_INPUT_BYTES + 512)
-            * workflow.MAX_STAGES,
+            'max_calls': settings.review_max_calls,
+            'max_input_tokens': (settings.review_input_byte_limit + 512)
+            * settings.review_max_calls,
             'max_output_tokens': _MODEL['max_output_tokens']
-            * workflow.MAX_STAGES,
+            * settings.review_max_calls,
             'max_milliseconds': _MODEL['timeout_seconds']
             * 1000
-            * workflow.MAX_STAGES,
+            * settings.review_max_calls,
         },
     }
 

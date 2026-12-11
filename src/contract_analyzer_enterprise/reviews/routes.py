@@ -96,7 +96,7 @@ async def start_review(
                 tuple(body.units),
                 body.mode,
             ),
-            model_id=state.settings.gemini_model,
+            settings=state.settings,
         )
     except workspaces.WorkspaceNotFound as error:
         raise HTTPException(

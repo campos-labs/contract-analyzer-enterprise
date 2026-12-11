@@ -32,3 +32,29 @@ Registre a divisão efetiva em blocos e confirme que pelo menos uma dependência
 - A substituição esperada deve passar na validação, apontar para o DOCX principal e ter os textos anterior e posterior indicados no gabarito. Uma edição que inclua mais texto pode ser creditada se preservar integralmente o texto ao redor da substituição. Qualquer proposta em um caso com zero propostas é falso positivo.
 - Registre por execução chamadas, tokens de entrada e saída, custo pela tabela verificada no dia e latência de ponta a ponta, incluindo falhas e retries. Compare medianas, máximos e quantidade de execuções completas. Separe o controle sem modelo e os testes de falha com provedor controlado do comparativo de custo e qualidade.
 - A recomendação de um modelo precisa de zero omissões materiais, zero falsos achados, evidências obrigatórias completas, zero citações inválidas publicadas e a proposta aplicável do caso FOCAL. Quando os dois atingirem esse patamar, prefira a opção de menor custo por revisão completa. Use latência como critério adicional.
+
+## Piloto compacto Hydrogen × Neon
+
+O piloto combina o FOCAL `capacity_exception_mismatch` com o FULL
+`document_delivery_exception_coherent` de `pilot_full.json`. O FULL tem
+uma regra, uma exceção válida, dois blocos locais e uma consolidação. Seu
+teto de 6.350 bytes por etapa força a rota hierárquica em um caso pequeno.
+
+```powershell
+uv run python tools/plan_review_pilot.py .smoke/piloto-plano
+```
+
+O planejamento não chama o Gemini. Para executar o comparativo, configure
+`CAE19_PILOT_DATABASE_URL` com um banco PostgreSQL novo e descartável no
+loopback (prefixo `cae19_pilot_`) e forneça a credencial Gemini por variável
+de ambiente. Passe o teto aprovado em dólares e use outro diretório novo.
+
+```powershell
+uv run python tools/run_review_pilot.py .smoke/piloto-real --approved-usd 1.20
+```
+
+O piloto permite até oito chamadas, sem retries automáticos, até US$ 0,30
+no FOCAL e US$ 1,20 no total, pelas tarifas Standard. `plan.json` registra
+configuração e hashes, `ledger.jsonl` registra as reservas antes do
+enfileiramento e `results.jsonl` registra os resultados e o consumo observado.
+O FULL extenso permanece reservado à avaliação de aceite da #18.
