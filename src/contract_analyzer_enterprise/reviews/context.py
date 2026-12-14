@@ -18,6 +18,9 @@ _ANNEX = re.compile(
     r'anexo\s+(\w+)\b',
     re.IGNORECASE,
 )
+# Sem marcador de seção, grupos de milhar seguidos de espaço podem
+# indicar quantidades. Mantê-los no corpo evita cortar a cláusula.
+_GROUPED_NUMBER = re.compile(r'^\s*[0-9]{1,3}(?:\.[0-9]{3})+(?=\s|$)')
 _SECTION = re.compile(
     r'^\s*(?:§\s*|cláusula\s+|(?=\d+[.:–-]))'
     # Não retroceder de 1.000,00 para o suposto título "1.".
@@ -87,6 +90,7 @@ def _sections(doc):
             view.complete
             and unit.id not in cells
             and not _ANNEX.match(view.text.lstrip())
+            and not _GROUPED_NUMBER.match(view.text)
             and _SECTION.match(view.text)
         )
         if match:

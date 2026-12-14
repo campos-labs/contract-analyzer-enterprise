@@ -36,7 +36,7 @@ from .semantic import (
     evaluate_focal,
 )
 
-WORKFLOW_VERSION = 3
+WORKFLOW_VERSION = 4
 MAX_STAGES = 18
 
 

@@ -234,7 +234,10 @@ estruturada exigem revisão e republicação para evitar uma troca silenciosa
 de alvo ou de aplicabilidade.
 No FOCAL, somente a versão selecionada pode ser avaliada. Se ela perder
 precedência ou pertencer à outra parte, nenhuma substituta é acionada.
-Conclua jobs pendentes antes da atualização para o fluxo 3. Resultados
+Quantidades como `1.500 unidades` continuam no corpo da seção. Para
+referenciar uma seção com essa numeração, use um título inequívoco
+como `§1.500. Capacidade` ou `1.500. Capacidade`.
+Conclua jobs pendentes antes da atualização para o fluxo 4. Resultados
 anteriores continuam legíveis. Execuções com versão incompatível ficam
 indisponíveis e precisam ser solicitadas novamente.
 

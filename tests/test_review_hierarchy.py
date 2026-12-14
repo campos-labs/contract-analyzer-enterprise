@@ -192,6 +192,7 @@ def test_invalid_local_result_cannot_reach_global_stage():
         '§3 do Anexo II também se aplica.',
         'Cláusula 3 do Anexo II define a exceção.',
         '1.000,00 reais por mês.',
+        '1.500 unidades mensais.',
         '18.1. Preço do serviço.',
     ],
 )
@@ -287,7 +288,7 @@ def test_numbering_requires_unique_non_contradictory_labels():
             annex_numbers(labels, confirmation)
 
 
-@pytest.mark.parametrize('version', [1, 2])
+@pytest.mark.parametrize('version', [1, 2, 3])
 def test_old_checkpoint_cannot_run_a_different_plan(version):
     snapshot = {'workflow_version': version, 'model': {}}
     result = asyncio.run(
@@ -317,3 +318,36 @@ def test_unresolved_descriptive_reference_does_not_cut_off_section():
     assert ('attachment', 'u3') in scope.included
     assert scope.dependencies[-1].target is None
     assert scope.limitations
+
+
+@pytest.mark.parametrize('title', ['18.1 Preço', '18.1. Preço', '§18.1 Preço'])
+def test_numbered_subsection_keeps_quantities_until_sibling(title):
+    primary = _doc(DocumentRole.PRIMARY, 'Anexo I §18.1.', selected=('u1',))
+    annex = _doc(
+        DocumentRole.ATTACHMENT,
+        '§18. Escopo',
+        title,
+        '1.500.000 unidades anuais.',
+        'Prazo de 30 dias.',
+        '18.2 Exclusões',
+    )
+    scope = plan_scope((primary, annex), 'focal')
+    assert not scope.limitations
+    assert scope.included == (
+        ('primary', 'u1'),
+        ('attachment', 'u2'),
+        ('attachment', 'u3'),
+        ('attachment', 'u4'),
+    )
+
+
+def test_thousands_require_explicit_section_marker_for_lookup():
+    primary = _doc(DocumentRole.PRIMARY, 'Anexo I §1.500.', selected=('u1',))
+    quantity = _doc(DocumentRole.ATTACHMENT, '1.500 unidades mensais.')
+    assert plan_scope((primary, quantity), 'focal').limitations
+    explicit = _doc(
+        DocumentRole.ATTACHMENT, '§1.500. Capacidade', 'Prazo de 30 dias.'
+    )
+    assert ('attachment', 'u2') in plan_scope(
+        (primary, explicit), 'focal'
+    ).included
