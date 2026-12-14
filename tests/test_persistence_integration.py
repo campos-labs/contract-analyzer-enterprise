@@ -1550,3 +1550,151 @@ def test_full_hierarchy_resumes_with_postgres_and_original_citations(
         response = client.get(f'{path}/reviews/{run_id}')
         assert response.status_code == HTTPStatus.OK, response.text
         _assert_resumed_review(response.json(), checkpoint, prompts)
+
+
+def _publish_party_rules(client, path, headers, publisher):
+    policies = []
+    for party, limit in [
+        ('contratante', 'mínimo de 40'),
+        ('contratada', 'máximo de 30'),
+    ]:
+        draft = client.post(
+            f'{path}/policies',
+            headers=headers,
+            json={
+                'title': f'Pagamento · {party}',
+                'rule_key': 'pagamento',
+                'party': party,
+                'instruction': 'Verifique o prazo e a presença de penalidade.',
+                'applicable_term': 'multa',
+                'source_text': f'Prazo {limit} dias.',
+                'valid_from': '2026-01-01',
+            },
+        )
+        assert draft.is_success, draft.text
+        policies.append(draft.json()['id'])
+    approval = _login(client, publisher)
+    for policy in policies:
+        assert client.post(
+            f'/api/v1/policy-publication/{policy}/publish', headers=approval
+        ).is_success
+
+
+def _party_response(calls):
+    async def generate(_self, *, prompt, **_options):
+        data = json.loads(prompt.split('\n', 1)[1])
+        calls.append(data)
+        policy, source = next(iter(data['sources'].items()))
+        principal, second, first, body = data['units']
+        assert data['annex_numbers'] == {
+            second['document']: 2,
+            first['document']: 1,
+        }
+        assert 'penalidade pecuniária' in body['text']
+        finding = 'máximo' in source
+        return GeminiResponse(
+            json.dumps({
+                'outcome': 'finding' if finding else 'compliant',
+                'reason': 'O prazo excede 30 dias.'
+                if finding
+                else 'O prazo supera o mínimo.',
+                'citations': [principal, second, body],
+                'sources': [{'source': policy, 'text': source}],
+                'replacement': {
+                    'target': {**principal, 'text': '45 dias'},
+                    'after': '30 dias',
+                }
+                if finding
+                else None,
+            }),
+            'controlled',
+            GeminiUsage(input_tokens=200, candidate_tokens=80),
+        )
+
+    return generate
+
+
+def _reversed_upload(client, path, headers, directory):
+    files = []
+    for index, lines in enumerate([
+        ['Pagamento em 45 dias conforme §18 do Anexo I.'],
+        ['Anexo II. Garantias.'],
+        ['Anexo I. Condições.', '§18. A penalidade pecuniária está prevista.'],
+    ]):
+        file = directory / f'documento-{index}.docx'
+        rewrite_body(
+            file,
+            ''.join(
+                f'<w:p><w:r><w:t>{line}</w:t></w:r></w:p>' for line in lines
+            ),
+        )
+        files.append((
+            'anexos' if index else 'principal',
+            (file.name, file.read_bytes()),
+        ))
+    response = client.post(
+        f'{path}/documents',
+        headers={**headers, 'Idempotency-Key': str(uuid4())},
+        data={'expected_version': '0'},
+        files=files,
+    )
+    assert response.is_success, response.text
+    return response.json()['command_id']
+
+
+def test_party_and_annexes_are_frozen_and_search_does_not_skip_rules(
+    dsn, database, monkeypatch, tmp_path
+):
+    owner, publisher = _account(database), _account(database)
+    monkeypatch.setenv('APP_DATABASE_URL', dsn)
+    monkeypatch.setenv('APP_STORAGE_ROOT', str(tmp_path))
+    monkeypatch.setenv('APP_REVIEW_PUBLISHER_USERNAME', publisher)
+    monkeypatch.setenv('APP_GEMINI_API_KEY', 'synthetic-key')
+    calls = []
+    monkeypatch.setattr(
+        focal.GeminiAdapter, 'generate', _party_response(calls)
+    )
+    with _api_client() as client:
+        headers = _login(client, owner)
+        workspace = _create(client, headers)
+        path = f'{BASE}/{workspace}'
+        _publish_party_rules(client, path, headers, publisher)
+        headers = _login(client, owner)
+        inspection = _reversed_upload(client, path, headers, tmp_path)
+        with _worker(dsn, tmp_path) as worker:
+            assert _wait_job(database, workspace, 'succeeded', worker)[3]
+        for party, expected in [
+            (None, 'partial'),
+            ('contratante', 'compliant'),
+            ('contratada', 'finding'),
+        ]:
+            body = {
+                'mode': 'full',
+                'party': party,
+                'inspection_id': inspection,
+                'authorized_for_gemini': True,
+                'annexes': [2, 1],
+            }
+            row = _verify_review_status(
+                client,
+                path,
+                headers,
+                body,
+                lambda run_id: _queue_and_process_review(
+                    dsn, Settings(), run_id
+                ),
+            )
+            assert row['party'] == party
+            assert row['result']['coverage'] == expected
+            assert row['provider_attempts'] == int(bool(party))
+            assert [doc['annex_number'] for doc in row['documents'][1:]] == [
+                2,
+                1,
+            ]
+            assert all(
+                not item['locations'] for item in row['result']['rule_results']
+            )
+        assert [call['rule']['instruction'].split()[-1] for call in calls] == [
+            'contratante.',
+            'contratada.',
+        ]

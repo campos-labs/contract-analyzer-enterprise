@@ -1,6 +1,8 @@
 """Execução da revisão completa ou focal com estado durável por etapa."""
 
 import json
+import re
+import unicodedata
 from asyncio import to_thread
 from dataclasses import asdict
 from datetime import date, datetime
@@ -34,7 +36,7 @@ from .semantic import (
     evaluate_focal,
 )
 
-WORKFLOW_VERSION = 1
+WORKFLOW_VERSION = 2
 MAX_STAGES = 18
 
 
@@ -65,6 +67,7 @@ def _result(coverage: str, reason: str) -> dict:
 
 class _Stages:
     def __init__(self, run, budget, adapter, saver):
+        self.party = run['snapshot'].get('party')
         self.model = run['snapshot']['model']
         self.as_of = date.fromisoformat(run['snapshot']['as_of'])
         self.budget = budget
@@ -167,7 +170,11 @@ class _Stages:
 def _documents(snapshot, report, choices) -> tuple[ScopedDocument, ...]:
     return tuple(
         ScopedDocument(
-            row['id'], mapped.role, mapped.document, (unit,) if unit else ()
+            row['id'],
+            mapped.role,
+            mapped.document,
+            (unit,) if unit else (),
+            row.get('annex_number'),
         )
         for row, mapped, unit in zip(
             snapshot['documents'],
@@ -178,34 +185,76 @@ def _documents(snapshot, report, choices) -> tuple[ScopedDocument, ...]:
     )
 
 
-def _applies(policy, scope, documents) -> bool:
-    term = policy['applicable_term']
-    if not term:
-        return True
+def _normalized(text):
+    return ' '.join(unicodedata.normalize('NFC', text).casefold().split())
+
+
+def term_locations(term, scope, documents):
+    # Busca auxiliar. Offsets e citações continuam na projeção original.
+    pattern = re.compile(r'(?<!\w)' + re.escape(_normalized(term)) + r'(?!\w)')
     selected = set(scope.included)
-    return any(
-        (doc.reference, unit.id) in selected
-        and unit.proposed_view
-        and term.casefold() in unit.proposed_view.text.casefold()
+    return [
+        (doc.reference, unit.id)
         for doc in documents
         for unit in doc.document.units
-    )
+        if (doc.reference, unit.id) in selected
+        and unit.proposed_view
+        and pattern.search(_normalized(unit.proposed_view.text))
+    ]
 
 
-async def _rule_result(stages, scope, documents, policy, config):
-    if scope.limitations:
+def check_documents(scope, documents):
+    # Só alvos explícitos, completos e sem dependências incertas.
+    blocked = {link.source for link in scope.dependencies if not link.target}
+    while True:
+        parents = {
+            link.source
+            for link in scope.dependencies
+            if blocked.intersection(link.section)
+        }
+        if parents <= blocked:
+            break
+        blocked.update(parents)
+    allowed = tuple(key for key in scope.included if key not in blocked)
+    return {
+        0 if doc.role == 'primary' else doc.annex_number: doc
+        for doc in select_units(documents, allowed)
+        if doc.role == 'primary' or doc.annex_number
+    }
+
+
+def _restriction(stages, scope, policy):
+    if policy.get('policy_version') == 1 and (
+        policy['applicable_term'] or policy['check_definition']
+    ):
+        return _result(
+            'insufficient_evidence',
+            'Revise e republique a regra com busca e numeração contratuais.',
+        )
+    if party := policy.get('party'):
+        if not stages.party:
+            return _result(
+                'insufficient_evidence', 'Informe a parte representada.'
+            )
+        if stages.party != party:
+            return _result(
+                'not_applicable', f'Regra exclusiva da parte {party}.'
+            )
+    if scope.limitations and policy['check_definition'] is None:
         return _result(
             'insufficient_evidence', 'O escopo tem limitações verificáveis.'
         )
-    if not _applies(policy, scope, documents):
-        return _result(
-            'not_applicable', 'Termo de aplicabilidade ausente no recorte.'
-        )
-    source = _source(policy)
-    if not source.eligible(stages.as_of):
+    if not _source(policy).eligible(stages.as_of):
         return _result(
             'insufficient_evidence', 'Fonte obrigatória inelegível.'
         )
+    return None
+
+
+async def _rule_result(stages, scope, documents, policy, config):
+    if restriction := _restriction(stages, scope, policy):
+        return restriction
+    source = _source(policy)
     if policy['check_definition'] is not None:
         try:
             await stages.budget.require_sources((UUID(source.reference),))
@@ -214,20 +263,13 @@ async def _rule_result(stages, scope, documents, policy, config):
                 'insufficient_evidence',
                 'Fonte inelegível antes da verificação.',
             )
-        scoped_by_id = {
-            doc.reference: doc
-            for doc in select_units(documents, scope.included)
-        }
-        scoped_by_position = {
-            index: scoped_by_id[doc.reference]
-            for index, doc in enumerate(documents)
-            if doc.reference in scoped_by_id
-        }
+        scoped_by_position = check_documents(scope, documents)
         check = CHECKS_ADAPTER.validate_python(policy['check_definition'])
         return evaluate_check(check, scoped_by_position, as_of=stages.as_of)
-    rule = FocalRule(
-        source.reference, policy['instruction'], (source.reference,)
-    )
+    instruction = policy['instruction']
+    if stages.party:
+        instruction += f' Parte representada: {stages.party}.'
+    rule = FocalRule(source.reference, instruction, (source.reference,))
 
     async def evaluate(stage, stage_rule, selected):
         return await stages.evaluate(stage, stage_rule, selected, source)
@@ -306,6 +348,12 @@ async def execute(pool, settings, run, attempt) -> dict:
             result = await _rule_result(
                 stages, scope, documents, policy, config
             )
+            if term := policy['applicable_term']:
+                result = {
+                    **result,
+                    'search_term': term,
+                    'locations': term_locations(term, scope, documents),
+                }
             authority = policy['decision_authority']
             outcomes.append({
                 **result,
@@ -319,7 +367,9 @@ async def execute(pool, settings, run, attempt) -> dict:
                 else None,
             })
     return {
-        'coverage': _coverage(outcomes, snapshot['not_evaluated_rules']),
+        'coverage': 'partial'
+        if scope.limitations
+        else _coverage(outcomes, snapshot['not_evaluated_rules']),
         'rule_results': outcomes,
         'scope': asdict(scope),
         'not_evaluated_rules': snapshot['not_evaluated_rules'],

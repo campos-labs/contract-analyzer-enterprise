@@ -38,6 +38,10 @@ PolicyText = Annotated[
 
 
 class ReviewInput(BaseModel):
+    party: Literal['contratante', 'contratada'] | None = None
+    annexes: list[Annotated[int, Field(strict=True, ge=1, le=8)]] = Field(
+        default_factory=list, max_length=8
+    )
     inspection_id: UUID
     policy_id: UUID | None = None
     units: list[UnitId | None] = Field(default_factory=list, max_length=9)
@@ -46,6 +50,7 @@ class ReviewInput(BaseModel):
 
 
 class PolicyInput(BaseModel):
+    party: Literal['contratante', 'contratada'] | None = None
     title: Annotated[
         str,
         StringConstraints(strip_whitespace=True, min_length=1, max_length=120),
@@ -95,6 +100,8 @@ async def start_review(
                 idempotency_key,
                 tuple(body.units),
                 body.mode,
+                tuple(body.annexes),
+                body.party,
             ),
             settings=state.settings,
         )
@@ -113,7 +120,8 @@ async def list_reviews(request: Request, workspace_id: UUID, user: Reader):
         cursor = await connection.execute(
             """
             SELECT r.id, i.version, coalesce(p.title, 'Revisão completa')
-                   AS title, r.created_at, r.snapshot->>'mode' AS mode
+                   AS title, r.created_at, r.snapshot->>'mode' AS mode,
+                   r.snapshot->>'party' AS party
             FROM cae_domain.focal_runs r
             JOIN cae_domain.inspections i ON i.id = r.inspection_id
             JOIN cae_domain.workspaces w ON w.id = i.workspace_id
@@ -152,9 +160,10 @@ async def draft_policy(
             INSERT INTO cae_domain.focal_policies (
                 id, workspace_id, author_id, title, instruction, source_text,
                 valid_from, valid_until, rule_key, precedence,
-                applicable_term, decision_authority, check_definition
+                applicable_term, party, decision_authority, check_definition
             )
-            SELECT %s, w.id, w.owner_id, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            SELECT %s, w.id, w.owner_id, %s, %s, %s, %s, %s,
+                   %s, %s, %s, %s, %s, %s
             FROM cae_domain.workspaces w WHERE w.id = %s AND w.owner_id = %s
             RETURNING id
             """,
@@ -168,6 +177,7 @@ async def draft_policy(
                 body.rule_key,
                 body.precedence,
                 body.applicable_term,
+                body.party,
                 body.decision_authority,
                 Jsonb(body.check.model_dump(mode='json'))
                 if body.check
@@ -186,7 +196,7 @@ async def list_policies(request: Request, workspace_id: UUID, user: Reader):
     async with request.app.state.pool.connection() as connection:
         cursor = await connection.execute(
             """
-            SELECT p.id, p.title, p.published_at, p.withdrawn_at
+            SELECT p.id, p.title, p.published_at, p.withdrawn_at, p.party
             FROM cae_domain.focal_policies p
             JOIN cae_domain.workspaces w ON w.id = p.workspace_id
             WHERE w.id = %s AND w.owner_id = %s
@@ -219,7 +229,7 @@ async def publication(request: Request, user: Reader):
             SELECT p.id, p.title, p.instruction, p.source_text, p.valid_from,
                    p.valid_until, p.published_at, w.name AS workspace,
                    p.rule_key, p.precedence, p.decision_authority,
-                   p.applicable_term, p.check_definition
+                   p.applicable_term, p.party, p.check_definition
             FROM cae_domain.focal_policies p
             JOIN cae_domain.workspaces w ON w.id = p.workspace_id
             WHERE p.withdrawn_at IS NULL AND p.author_id <> %s

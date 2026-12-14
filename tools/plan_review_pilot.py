@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -16,7 +17,10 @@ from contract_analyzer_enterprise.documents.opc import PackageLimits
 from contract_analyzer_enterprise.documents.service import validate_document
 from contract_analyzer_enterprise.documents.word import map_document
 from contract_analyzer_enterprise.reviews import focal
-from contract_analyzer_enterprise.reviews.context import plan_scope
+from contract_analyzer_enterprise.reviews.context import (
+    annex_numbers,
+    plan_scope,
+)
 from contract_analyzer_enterprise.reviews.hierarchy import build_graph
 from contract_analyzer_enterprise.reviews.semantic import (
     FocalRule,
@@ -77,7 +81,28 @@ def _load_documents(folder, inputs):
         role = DocumentRole.ATTACHMENT if index else DocumentRole.PRIMARY
         selected = (units[selections[alias]],) if alias in selections else ()
         documents.append(ScopedDocument(reference, role, document, selected))
-    return tuple(documents), aliases
+
+    numbers = annex_numbers(
+        [
+            next(
+                (
+                    u.proposed_view.text
+                    for u in d.document.units
+                    if u.proposed_view and u.proposed_view.text.strip()
+                ),
+                '',
+            )
+            for d in documents[1:]
+        ],
+        (),
+    )
+    return (
+        documents[0],
+        *(
+            replace(d, annex_number=n)
+            for d, n in zip(documents[1:], numbers, strict=True)
+        ),
+    ), aliases
 
 
 def _frozen_rule(inputs: dict) -> tuple[FocalRule, SourceSnapshot]:

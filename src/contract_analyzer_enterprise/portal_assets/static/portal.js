@@ -71,7 +71,8 @@ async function loadPublication() {
     append(card, 'blockquote', row.source_text);
     append(card, 'p', 'Vigência: ' + row.valid_from + (row.valid_until ? ' até ' + row.valid_until : ' em diante'));
     if (row.rule_key) append(card, 'p', row.rule_key + ' · precedência ' + row.precedence);
-    if (row.applicable_term) append(card, 'p', 'Termo exigido · ' + row.applicable_term);
+    if (row.party) append(card, 'p', 'Parte · ' + row.party);
+    if (row.applicable_term) append(card, 'p', 'Termo de busca · ' + row.applicable_term);
     append(card, 'p', 'Alçada · ' + row.decision_authority);
     if (row.check_definition) {
       const check = append(card, 'details', '');
@@ -103,6 +104,7 @@ async function loadWorkspaces(selected) {
 async function loadWorkspace(id) {
   const generation = ++state.generation;
   state.inspection = null;
+  $('review').reset();
   $('workspace-content').hidden = true;
   $('review-section').hidden = true;
   $('review-history').hidden = true;
@@ -118,7 +120,7 @@ async function loadWorkspace(id) {
   $('policy').replaceChildren();
   option($('policy'), '', 'Selecione uma regra');
   for (const policy of policies.filter((item) => item.published_at)) {
-    option($('policy'), policy.id, policy.title + (policy.withdrawn_at ? ' · fonte retirada' : ''));
+    option($('policy'), policy.id, policy.title + (policy.party && !policy.title.endsWith(' · ' + policy.party) ? ' · ' + policy.party : '') + (policy.withdrawn_at ? ' · fonte retirada' : ''));
   }
   const drafts = policies.filter((item) => !item.published_at).length;
   $('policy-status').textContent = drafts ? drafts + ' regra(s) aguardam publicação.' : '';
@@ -136,8 +138,22 @@ async function loadWorkspace(id) {
 function showScope(documents) {
   const parent = $('unit-selects');
   parent.replaceChildren();
+  $('annexes').replaceChildren();
   documents.forEach(({document}, index) => {
-    const label = append(parent, 'label', index === 0 ? 'Trecho do principal' : 'Trecho do anexo ' + index);
+    if (index) {
+      const first = document.units.find(u => u.proposed_view?.complete && u.proposed_view.text.trim());
+      const title = first?.proposed_view.text.trim() || '';
+      const match = /^anexo\s+([ivx]+|[1-8])\b/i.exec(title);
+      const number = match && (Number(match[1]) || ['I','II','III','IV','V','VI','VII','VIII'].indexOf(match[1].toUpperCase()) + 1);
+      const field = append($('annexes'), 'label', 'Número contratual do arquivo ' + index + ' · ' + title.slice(0, 90));
+      const input = append(field, 'input', '');
+      input.type = 'number';
+      input.required = true;
+      input.min = 1;
+      input.max = 8;
+      input.value = number || (documents.length === 2 ? 1 : '');
+    }
+    const label = append(parent, 'label', index === 0 ? 'Trecho do principal' : 'Trecho do arquivo ' + index);
     const select = append(label, 'select', '');
     select.required = index === 0;
     if (index !== 0) option(select, '', 'Incluir quando citado por uma remissão');
@@ -204,6 +220,7 @@ function showReview(row) {
   append(parent, 'h3', outcome ? states[outcome.coverage] : states[row.status]);
   append(parent, 'p', 'Revisão ' + row.version + ' · ' + row.provider_attempts + ' tentativa(s) do modelo');
   if (row.version !== state.workspace.current_version) append(parent, 'p', 'Resultado de uma versão anterior.');
+  if (row.party) append(parent, 'p', 'Parte representada · ' + row.party);
   if (!outcome) return;
   if (outcome.scope) {
     const {selected, included, not_evaluated, dependencies, limitations} = outcome.scope;
@@ -222,6 +239,7 @@ function showReview(row) {
   for (const rule of rules) {
     const card = append(parent, 'section', '');
     append(card, 'h4', rule.title + ' · ' + states[rule.coverage]);
+    if (rule.search_term) append(card, 'p', 'Busca auxiliar · ' + rule.search_term + ' · ' + rule.locations.length + ' trecho(s)');
     if (rule.route) append(card, 'p', rule.route === 'direct' ? 'Rota direta' : 'Rota hierárquica');
     if (rule.blocks) {
       append(card, 'p', rule.blocks + ' blocos revisados · ' + rule.original_units_in_consolidation.length + ' trechos originais na consolidação');
@@ -246,8 +264,8 @@ function showUnits(parent, documents, units, title) {
     grouped.get(document).push(unit);
   }
   for (const [document, entries] of grouped) {
-    const {position} = documents.find(({id}) => id === document);
-    const label = position === 0 ? 'Principal' : 'Anexo ' + position;
+    const {position, annex_number} = documents.find(({id}) => id === document);
+    const label = position === 0 ? 'Principal' : 'Anexo ' + (annex_number ?? position);
     append(parent, 'p', label + ' · ' + entries.join(', '));
   }
 }
@@ -255,7 +273,8 @@ function showUnits(parent, documents, units, title) {
 function showOutcome(parent, row, outcome) {
   append(parent, 'p', outcome.reason);
   for (const citation of outcome.evidence || []) {
-    const number = row.documents.find((document) => document.id === citation.document_reference).position;
+    const doc = row.documents.find((document) => document.id === citation.document_reference);
+    const number = doc.annex_number ?? doc.position;
     const label = number === 0 ? 'Principal' : 'Anexo ' + number;
     append(parent, 'h4', label + ' · ' + citation.anchor.unit_id);
     const link = append(parent, 'a', 'Baixar original');
@@ -290,7 +309,7 @@ async function loadHistory(root, generation, selected) {
   select.replaceChildren();
   option(select, '', 'Selecione uma revisão');
   for (const row of rows) {
-    option(select, row.id, 'Versão ' + row.version + ' · ' + row.title + ' · ' + new Date(row.created_at).toLocaleString('pt-BR'));
+    option(select, row.id, 'Versão ' + row.version + ' · ' + row.title + (row.party ? ' · ' + row.party : '') + ' · ' + new Date(row.created_at).toLocaleString('pt-BR'));
   }
   select.value = selected || '';
   $('review-history').hidden = rows.length === 0;
@@ -325,7 +344,7 @@ submit('upload', async (data, form) => {
 submit('draft', async (data, form) => {
   const id = state.workspace.id;
   const policy = Object.fromEntries(data);
-  for (const key of ['valid_until', 'rule_key', 'applicable_term']) {
+  for (const key of ['valid_until', 'rule_key', 'applicable_term', 'party']) {
     if (!policy[key]) delete policy[key];
   }
   policy.precedence = Number(policy.precedence || '0');
@@ -340,7 +359,8 @@ submit('review', async (data, form) => {
   const path = root + '/reviews';
   const mode = $('mode').value;
   const body = {
-    inspection_id: state.inspection.command_id, mode,
+    inspection_id: state.inspection.command_id, mode, party: data.get('party') || null,
+    annexes: Array.from($('annexes').querySelectorAll('input'), input => Number(input.value)),
     authorized_for_gemini: data.has('approved'),
   };
   if (mode === 'focal') {

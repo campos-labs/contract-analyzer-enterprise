@@ -13,11 +13,14 @@ Unit = tuple[str, str]
 _ROMAN = ('I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII')
 _ANNEX = re.compile(
     r'\banexo\s+([IVX]+|[0-9]+)\s*[,–-]?\s*'
-    r'(?:§\s*|cláusula\s+)([0-9]+(?:\.[0-9]+)*)\b',
+    r'(?:§\s*|cláusula\s+)([0-9]+(?:\.[0-9]+)*)\b'
+    r'|(?:§\s*|\bcláusula\s+)([0-9]+(?:\.[0-9]+)*)\s+do\s+'
+    r'anexo\s+([IVX]+|[0-9]+)\b',
     re.IGNORECASE,
 )
 _SECTION = re.compile(
-    r'^\s*(?:§\s*|cláusula\s+)?([0-9]+(?:\.[0-9]+)*)(?=[.\s:–-]|$)',
+    r'^\s*(?:§\s*|cláusula\s+|(?=\d+[.:–-]))'
+    r'([0-9]+(?:\.[0-9]+)*)(?=[.\s:–-]|$)',
     re.IGNORECASE,
 )
 
@@ -27,6 +30,7 @@ class Dependency:
     source: Unit
     reference: str
     target: Unit | None
+    section: tuple[Unit, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,16 +48,62 @@ def _annex_index(label: str) -> int:
     return int(label) if label in '12345678' and len(label) == 1 else 0
 
 
-def _section_index(documents: tuple[ScopedDocument, ...]) -> dict:
-    sections = {}
-    for index, doc in enumerate(documents):
-        if index == 0:
+_TITLE = re.compile(r'^\s*anexo\s+(\w+)\b', re.IGNORECASE)
+
+
+def annex_numbers(
+    headings: list[str], confirmed: tuple[int, ...]
+) -> tuple[int, ...]:
+    """Uma identificação por revisão, independente da ordem de upload."""
+    if confirmed and len(confirmed) != len(headings):
+        raise ValueError('Identifique todos os anexos.')
+    numbers = []
+    for index, title in enumerate(headings):
+        match = _TITLE.match(title)
+        declared = _annex_index(match[1]) if match else None
+        number = confirmed[index] if confirmed else declared
+        if number is None and len(headings) == 1:
+            number = 1
+        if not number or number in numbers or declared not in {None, number}:
+            raise ValueError(
+                'Anexo sem número, repetido ou incompatível com o título.'
+            )
+        numbers.append(number)
+    return tuple(numbers)
+
+
+def _sections(doc):
+    # Tabelas pertencem à seção corrente. Números nas células não a encerram.
+    cells = set()
+    current = []
+    for unit in doc.document.units:
+        if unit.kind == 'cell' or unit.parent_id in cells:
+            cells.add(unit.id)
+        view = unit.proposed_view
+        if not view:
             continue
-        for unit in doc.document.units:
-            view = unit.proposed_view
-            if view and view.complete and (match := _SECTION.match(view.text)):
-                key = index, match[1]
-                sections.setdefault(key, []).append((doc.reference, unit.id))
+        match = (
+            view.complete
+            and unit.id not in cells
+            and _SECTION.match(view.text)
+        )
+        if match:
+            while current and not match[1].startswith(current[-1][0] + '.'):
+                yield current.pop()
+            current.append((match[1], []))
+        if not view.complete or view.text.strip():
+            for _, members in current:
+                members.append((doc.reference, unit.id))
+    yield from current
+
+
+def _section_index(documents):
+    sections = {}
+    for doc in documents[1:]:
+        for label, members in _sections(doc):
+            sections.setdefault((doc.annex_number, label), []).append(
+                tuple(members)
+            )
     return sections
 
 
@@ -66,12 +116,17 @@ def _expand(
     while pending:
         source = pending.popleft()
         for match in _ANNEX.finditer(texts[source]):
-            choices = sections.get((_annex_index(match[1]), match[2]), ())
-            target = choices[0] if len(choices) == 1 else None
-            dependencies.append(Dependency(source, match[0], target))
-            if target is not None and target not in included:
-                included.add(target)
-                pending.append(target)
+            number = _annex_index(match[1] or match[4])
+            choices = sections.get((number, match[2] or match[3]), ())
+            section = choices[0] if len(choices) == 1 else ()
+            if any(key not in texts for key in section):
+                section = ()
+            target = section[0] if section else None
+            dependencies.append(Dependency(source, match[0], target, section))
+            for member in section:
+                if member not in included:
+                    included.add(member)
+                    pending.append(member)
     return included, tuple(dependencies)
 
 

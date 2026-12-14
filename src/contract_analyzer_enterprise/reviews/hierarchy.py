@@ -66,13 +66,9 @@ def _consolidation_units(
     # Um trecho relevante leva junto as remissões explícitas que o sustentam.
     references = {}
     for dependency in scope.dependencies:
-        if dependency.target is not None:
-            references.setdefault(dependency.source, []).append(
-                dependency.target
-            )
-            references.setdefault(dependency.target, []).append(
-                dependency.source
-            )
+        for member in dependency.section:
+            references.setdefault(dependency.source, []).append(member)
+            references.setdefault(member, []).append(dependency.source)
     pending = list(selected)
     while pending:
         for target in references.get(pending.pop(), ()):

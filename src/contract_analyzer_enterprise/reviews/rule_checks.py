@@ -39,7 +39,8 @@ class _CheckInput(BaseModel):
 
 
 class DocumentQuote(_CheckInput):
-    document_position: int = Field(ge=0, strict=True)
+    # 0 = principal, 1..8 = número contratual do anexo.
+    document_position: int = Field(ge=0, le=8, strict=True)
     unit_id: _Label
     quote: _Quote
 
@@ -230,7 +231,7 @@ def _registry(
 def evaluate_check(
     check: Checks, documents: Mapping[int, ScopedDocument], *, as_of: date
 ) -> dict:
-    """Avalia a regra publicada usando posições originais dos documentos."""
+    """Avalia a regra publicada usando a numeração contratual congelada."""
     try:
         return (
             _money(check, documents)

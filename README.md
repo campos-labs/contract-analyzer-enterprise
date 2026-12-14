@@ -199,17 +199,42 @@ provider. Para uma demonstração, prefira DOCX sintéticos.
 3. Em outra sessão do navegador, entre como publicador e publique a
    versão. Volte ao workspace e escolha **FULL** para avaliar as regras
    do workspace ou **FOCAL** para selecionar a regra e o trecho inicial.
-   Remissões no formato `Anexo I §2` são expandidas pela posição do
-   anexo e pelo identificador no início da unidade. Destinos incertos
-   ficam registrados como insuficiência.
+   Confira a parte representada e os números contratuais dos anexos.
+   O portal sugere a numeração pelo título inicial. Informe números
+   distintos de 1 a 8 quando o título não identificar os arquivos.
+   O número, a revisão e o hash ficam congelados juntos. A API recebe
+   `annexes` na ordem de upload (por exemplo, `[2, 1]`). Um anexo único
+   sem título numerado assume 1 por padrão. Conflitos com o título,
+   duplicatas ou múltiplos anexos sem identificação impedem o envio.
 4. Em **Resultados de revisão**, abra a execução para consultar a
    conclusão, as citações e uma substituição, quando houver.
 
-Para versões de uma mesma regra, cadastre a mesma chave. A maior
+Remissões como `Anexo I §18` e `§18 do Anexo I` incluem o corpo,
+subitens decimais e texto de tabelas simples até a próxima seção de
+mesmo nível ou superior. A consolidação recupera esses trechos originais.
+Destinos ausentes, repetidos, incompletos ou acima do orçamento impedem
+uma conclusão semântica segura. Formatos livres, numeração automática e
+limites implícitos de seção exigem conferência. A cobertura global continua
+parcial se houver limitações, mesmo com cálculos independentes concluídos.
+
+A parte (`party`) pode ser `contratante` ou `contratada`. Regras sem parte
+valem para ambas. Sem a seleção, políticas específicas ficam pendentes.
+O campo `applicable_term` serve para localizar ocorrências por palavra
+ou frase, sem excluir uma regra por ausência de texto. A busca normaliza
+espaços e Unicode em cópia, preservando as citações originais.
+
+Para versões de uma regra da mesma parte, use a mesma chave. A maior
 precedência vigente prevalece. Empates ficam pendentes de resolução. O
 registro de publicação, a janela de vigência e a alçada aparecem na
 avaliação. A API aceita verificações determinísticas estruturadas no campo
 `check` da regra, com alvos exatos no recorte e cadastro homologado.
+Em `document_position`, 0 identifica o principal e 1 a 8 o número
+contratual do anexo. Regras do fluxo 1 com filtro textual ou verificação
+estruturada exigem revisão e republicação para evitar uma troca silenciosa
+de alvo ou de aplicabilidade.
+Conclua jobs pendentes antes da migração para o fluxo 2. Resultados
+anteriores continuam legíveis. Execuções com versão incompatível ficam
+indisponíveis e precisam ser solicitadas novamente.
 
 Para comparar evidências, use um principal sintético com prazo de 45 dias
 para o Serviço A e uma fonte de 30 dias que permita exceções contratuais.

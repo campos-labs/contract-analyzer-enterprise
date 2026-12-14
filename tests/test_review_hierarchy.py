@@ -1,6 +1,8 @@
 import asyncio
+from dataclasses import replace
 from datetime import date
 
+import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
 from contract_analyzer_enterprise.documents.model import (
@@ -11,7 +13,11 @@ from contract_analyzer_enterprise.documents.model import (
     TextView,
     UnitKind,
 )
-from contract_analyzer_enterprise.reviews.context import plan_scope
+from contract_analyzer_enterprise.reviews import workflow
+from contract_analyzer_enterprise.reviews.context import (
+    annex_numbers,
+    plan_scope,
+)
 from contract_analyzer_enterprise.reviews.hierarchy import build_graph
 from contract_analyzer_enterprise.reviews.semantic import (
     FocalRule,
@@ -41,6 +47,7 @@ def _doc(role, *texts, selected=()):
             DocumentRevision('a' * 64, 10), 'word/document.xml', (), units
         ),
         selected,
+        1 if role == DocumentRole.ATTACHMENT else None,
     )
 
 
@@ -57,6 +64,7 @@ def test_focal_expands_transitive_annex_references():
             DocumentRole.ATTACHMENT,
             _doc(DocumentRole.ATTACHMENT, '§3 Exceção vigente.').document,
             (),
+            2,
         ),
     )
     scope = plan_scope(documents, 'focal')
@@ -174,3 +182,100 @@ def test_invalid_local_result_cannot_reach_global_stage():
     )
     assert result['result']['coverage'] == 'invalid_response'
     assert calls == ['block-0']
+
+
+@pytest.mark.parametrize('mode', ['full', 'focal'])
+@pytest.mark.parametrize('route', ['direct', 'hierarchical'])
+def test_section_beyond_header_reaches_final_stage(mode, route):
+    principal = _doc(
+        DocumentRole.PRIMARY,
+        'Ver §18 do Anexo I.',
+        'x' * 2200,
+        'y' * 2200,
+        selected=('u1', 'u2', 'u3'),
+    )
+    annex = _doc(
+        DocumentRole.ATTACHMENT,
+        '§18. Prazo',
+        'Prazo de 30 dias.',
+        '18.1 Exceções',
+        '§19. Outro assunto',
+    )
+    other = replace(
+        _doc(DocumentRole.ATTACHMENT, '§18. Prazo de 90 dias.'),
+        reference='other',
+        annex_number=2,
+    )
+    documents = (principal, other, annex)
+    scope = plan_scope(documents, mode)
+    assert not scope.limitations
+    assert scope.dependencies[0].section == tuple(
+        ('attachment', f'u{i}') for i in (1, 2, 3)
+    )
+    seen = []
+
+    async def evaluate(stage, _rule, subset):
+        if stage in {'direct', 'global'}:
+            seen.extend(
+                (doc.reference, unit)
+                for doc in subset
+                for unit in doc.unit_ids
+            )
+        return {
+            'coverage': 'insufficient_evidence',
+            'evidence': [
+                {
+                    'document_reference': doc.reference,
+                    'anchor': {'unit_id': 'u1'},
+                }
+                for doc in subset
+                if doc.reference == 'attachment' and 'u1' in doc.unit_ids
+            ],
+        }
+
+    graph = build_graph(
+        RULE,
+        SOURCES,
+        documents,
+        scope,
+        evaluate,
+        input_limit=16000 if route == 'direct' else 5900,
+        block_limit=8,
+        checkpointer=InMemorySaver(),
+    )
+    result = asyncio.run(
+        graph.ainvoke({}, {'configurable': {'thread_id': 'section'}})
+    )['result']
+    assert result['route'] == route
+    assert ('attachment', 'u2') in seen
+    assert ('primary', 'u1') in seen
+    if mode == 'focal' or route == 'hierarchical':
+        assert ('other', 'u1') not in seen
+        assert ('attachment', 'u4') not in seen
+
+
+def test_numbering_requires_unique_non_contradictory_labels():
+    assert annex_numbers(['Anexo II. B', 'Anexo I. A'], ()) == (2, 1)
+    assert annex_numbers(['B', 'A'], (2, 1)) == (2, 1)
+    for labels, confirmation in [
+        (['A', 'B'], ()),
+        (['Anexo I', 'Anexo I'], ()),
+        (['Anexo II'], (1,)),
+    ]:
+        with pytest.raises(ValueError, match='Anexo'):
+            annex_numbers(labels, confirmation)
+
+
+def test_old_checkpoint_cannot_run_a_different_plan():
+    snapshot = {'workflow_version': 1, 'model': {}}
+    result = asyncio.run(
+        workflow.execute(None, None, {'snapshot': snapshot}, None)
+    )
+    assert result['coverage'] == 'unavailable'
+
+
+def test_legacy_terms_require_republication_before_any_provider_call():
+    rule = {'policy_version': 1, 'applicable_term': 'multa'}
+    result = asyncio.run(workflow._rule_result(None, None, (), rule, {}))
+    assert result['coverage'] == 'insufficient_evidence'
+    assert 'republique' in result['reason']

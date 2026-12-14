@@ -14,7 +14,7 @@ from ..documents.storage import StorageError
 from ..jobs import enqueue_focal
 from ..settings import Settings
 from . import workflow
-from .context import Mode
+from .context import Mode, annex_numbers
 from .gemini import GeminiAdapter, GeminiError
 from .semantic import (
     PROMPT_VERSION,
@@ -48,6 +48,8 @@ class FocalCommand:
     key: UUID
     units: tuple[str | None, ...]
     mode: Mode | None = None
+    annexes: tuple[int, ...] = ()
+    party: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +62,8 @@ class Attempt:
 async def schedule(
     pool, queue, command: FocalCommand, *, settings: Settings
 ) -> UUID:
+    if not command.mode and (command.party or command.annexes):
+        raise FocalConflict('Informe o modo para definir parte ou anexos.')
     if command.mode == 'full':
         if command.units or command.policy_id is not None:
             raise FocalConflict(
@@ -85,7 +89,9 @@ async def schedule(
             raise workspaces.WorkspaceNotFound
         cursor = await connection.execute(
             """
-            SELECT id, policy_id, scope, snapshot->>'mode' AS mode
+            SELECT id, policy_id, scope, snapshot->>'mode' AS mode,
+                   snapshot->>'party' AS party,
+                   snapshot->'confirmed_annexes' AS annexes
             FROM cae_domain.focal_runs
             WHERE inspection_id = %s AND idempotency_key = %s
             """,
@@ -97,6 +103,8 @@ async def schedule(
                 previous['policy_id'] != command.policy_id
                 or previous['scope'] != scope
                 or previous['mode'] != command.mode
+                or previous['party'] != command.party
+                or tuple(previous['annexes'] or ()) != command.annexes
             ):
                 raise FocalConflict('Chave reutilizada em outra revisão.')
             return previous['id']
@@ -124,7 +132,15 @@ async def schedule(
         }
         if command.mode is None:
             snapshot['policy'] = await _policy_snapshot(connection, command)
+            if (
+                snapshot['policy']['party']
+                or snapshot['policy']['check_definition']
+            ):
+                raise FocalConflict(
+                    'Use o modo FOCAL ou FULL para esta regra.'
+                )
         else:
+            _bind_annexes(snapshot, inspection['report'], command)
             snapshot['model']['input_byte_limit'] = (
                 settings.review_input_byte_limit
             )
@@ -156,6 +172,29 @@ async def schedule(
         return run_id
 
 
+def _bind_annexes(snapshot, report, command):
+    titles = [
+        next(
+            (
+                view['text']
+                for unit in entry['document']['units']
+                if (view := unit['proposed_view'])
+                and view['text'].strip()
+                and view['complete']
+            ),
+            '',
+        )
+        for entry in report['documents'][1:]
+    ]
+    try:
+        numbers = annex_numbers(titles, command.annexes)
+    except ValueError as error:
+        raise FocalConflict(str(error)) from error
+    snapshot.update(party=command.party, confirmed_annexes=command.annexes)
+    for row, number in zip(snapshot['documents'][1:], numbers, strict=True):
+        row['annex_number'] = number
+
+
 def _validate_scope(
     report: dict, scope: list[str | None], *, allow_omitted_annexes: bool
 ) -> None:
@@ -184,8 +223,8 @@ async def _policy_snapshot(connection, command: FocalCommand) -> dict:
         """
         SELECT id, title, instruction, source_text, valid_from, valid_until,
                author_id, publisher_id, published_at, withdrawn_at,
-               rule_key, precedence, applicable_term, decision_authority,
-               check_definition
+               rule_key, precedence, applicable_term, party,
+               decision_authority, check_definition, policy_version
         FROM cae_domain.focal_policies
         WHERE workspace_id = %s AND id = %s
         """,
@@ -226,7 +265,9 @@ def _current_rules(
                 'reason': 'outside_validity',
             })
         else:
-            groups.setdefault(row['rule_key'] or row['id'], []).append(row)
+            groups.setdefault(
+                (row['rule_key'] or row['id'], row.get('party')), []
+            ).append(row)
     for versions in groups.values():
         priority = max(row['precedence'] for row in versions)
         highest = [row for row in versions if row['precedence'] == priority]
@@ -262,7 +303,8 @@ async def _workflow_snapshot(connection, command, as_of, settings: Settings):
             SELECT id, title, instruction, source_text,
                    valid_from, valid_until, author_id, publisher_id,
                    published_at, withdrawn_at, rule_key, precedence,
-                   applicable_term, decision_authority, check_definition
+                   applicable_term, party, decision_authority,
+                   check_definition, policy_version
             FROM cae_domain.focal_policies
             WHERE workspace_id = %s AND published_at IS NOT NULL
               AND (%s::text IS NULL OR rule_key = %s)
@@ -470,6 +512,7 @@ async def read(pool, workspace_id: UUID, user_id: UUID, run_id: UUID) -> dict:
                    r.snapshot->'model' AS model,
                    r.snapshot->'budget' AS budget,
                    r.snapshot->'documents' AS documents,
+                   r.snapshot->>'party' AS party,
                    CASE WHEN r.result IS NOT NULL THEN 'complete'
                         WHEN j.status = 'todo' THEN 'queued'
                         WHEN j.status = 'doing' THEN 'running'
