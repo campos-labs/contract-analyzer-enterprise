@@ -143,7 +143,7 @@ function showScope(documents) {
     if (index) {
       const first = document.units.find(u => u.proposed_view?.complete && u.proposed_view.text.trim());
       const title = first?.proposed_view.text.trim() || '';
-      const match = /^anexo\s+([ivx]+|[1-8])\b/i.exec(title);
+      const match = /^anexo\s+([ivxlcdm]+|[0-9]+)\b/i.exec(title);
       const number = match && (Number(match[1]) || ['I','II','III','IV','V','VI','VII','VIII'].indexOf(match[1].toUpperCase()) + 1);
       const field = append($('annexes'), 'label', 'Número contratual do arquivo ' + index + ' · ' + title.slice(0, 90));
       const input = append(field, 'input', '');
@@ -151,7 +151,7 @@ function showScope(documents) {
       input.required = true;
       input.min = 1;
       input.max = 8;
-      input.value = number || (documents.length === 2 ? 1 : '');
+      input.value = match ? (number || '') : (documents.length === 2 ? 1 : '');
     }
     const label = append(parent, 'label', index === 0 ? 'Trecho do principal' : 'Trecho do arquivo ' + index);
     const select = append(label, 'select', '');
@@ -220,7 +220,7 @@ function showReview(row) {
   append(parent, 'h3', outcome ? states[outcome.coverage] : states[row.status]);
   append(parent, 'p', 'Revisão ' + row.version + ' · ' + row.provider_attempts + ' tentativa(s) do modelo');
   if (row.version !== state.workspace.current_version) append(parent, 'p', 'Resultado de uma versão anterior.');
-  if (row.party) append(parent, 'p', 'Parte representada · ' + row.party);
+  if (row.mode) append(parent, 'p', 'Parte representada · ' + (row.party || 'não informada'));
   if (!outcome) return;
   if (outcome.scope) {
     const {selected, included, not_evaluated, dependencies, limitations} = outcome.scope;

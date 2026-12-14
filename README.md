@@ -232,7 +232,9 @@ Em `document_position`, 0 identifica o principal e 1 a 8 o número
 contratual do anexo. Regras do fluxo 1 com filtro textual ou verificação
 estruturada exigem revisão e republicação para evitar uma troca silenciosa
 de alvo ou de aplicabilidade.
-Conclua jobs pendentes antes da migração para o fluxo 2. Resultados
+No FOCAL, somente a versão selecionada pode ser avaliada. Se ela perder
+precedência ou pertencer à outra parte, nenhuma substituta é acionada.
+Conclua jobs pendentes antes da atualização para o fluxo 3. Resultados
 anteriores continuam legíveis. Execuções com versão incompatível ficam
 indisponíveis e precisam ser solicitadas novamente.
 

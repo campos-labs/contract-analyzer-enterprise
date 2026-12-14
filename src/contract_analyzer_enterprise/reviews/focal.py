@@ -314,8 +314,11 @@ async def _workflow_snapshot(connection, command, as_of, settings: Settings):
         )
         candidates = [_freeze_policy(row) for row in await cursor.fetchall()]
     policies, excluded = _current_rules(candidates, as_of)
-    if choice and not any(policy['id'] == choice['id'] for policy in policies):
-        policies = []
+    if choice:
+        # A precedência exige comparar versões, mas só a solicitada
+        # pertence ao recorte, mesmo quando ela for inelegível.
+        policies = [row for row in policies if row['id'] == choice['id']]
+        excluded = [row for row in excluded if row['id'] == choice['id']]
     return {
         'mode': command.mode,
         'workflow_version': workflow.WORKFLOW_VERSION,

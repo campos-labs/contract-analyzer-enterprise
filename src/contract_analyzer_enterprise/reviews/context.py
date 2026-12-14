@@ -15,12 +15,13 @@ _ANNEX = re.compile(
     r'\banexo\s+([IVX]+|[0-9]+)\s*[,–-]?\s*'
     r'(?:§\s*|cláusula\s+)([0-9]+(?:\.[0-9]+)*)\b'
     r'|(?:§\s*|\bcláusula\s+)([0-9]+(?:\.[0-9]+)*)\s+do\s+'
-    r'anexo\s+([IVX]+|[0-9]+)\b',
+    r'anexo\s+(\w+)\b',
     re.IGNORECASE,
 )
 _SECTION = re.compile(
     r'^\s*(?:§\s*|cláusula\s+|(?=\d+[.:–-]))'
-    r'([0-9]+(?:\.[0-9]+)*)(?=[.\s:–-]|$)',
+    # Não retroceder de 1.000,00 para o suposto título "1.".
+    r'([0-9]++(?:\.[0-9]++)*+)(?=[.\s:–-]|$)',
     re.IGNORECASE,
 )
 
@@ -48,7 +49,7 @@ def _annex_index(label: str) -> int:
     return int(label) if label in '12345678' and len(label) == 1 else 0
 
 
-_TITLE = re.compile(r'^\s*anexo\s+(\w+)\b', re.IGNORECASE)
+_TITLE = re.compile(r'^\s*anexo\s+([ivxlcdm]+|[0-9]+)\b', re.IGNORECASE)
 
 
 def annex_numbers(
@@ -85,6 +86,7 @@ def _sections(doc):
         match = (
             view.complete
             and unit.id not in cells
+            and not _ANNEX.match(view.text.lstrip())
             and _SECTION.match(view.text)
         )
         if match:

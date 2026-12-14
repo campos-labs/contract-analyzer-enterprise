@@ -36,7 +36,7 @@ from .semantic import (
     evaluate_focal,
 )
 
-WORKFLOW_VERSION = 2
+WORKFLOW_VERSION = 3
 MAX_STAGES = 18
 
 
@@ -384,6 +384,8 @@ def _coverage(outcomes: list[dict], excluded: list[dict]) -> str:
         'insufficient_evidence',
     } or any(row['reason'] == 'precedence_conflict' for row in excluded):
         return 'partial'
+    if states == {'not_applicable'}:
+        return 'not_applicable'
     if 'finding' in states:
         return 'finding'
     return 'compliant' if 'compliant' in states else 'insufficient_evidence'

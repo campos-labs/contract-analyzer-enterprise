@@ -1552,17 +1552,15 @@ def test_full_hierarchy_resumes_with_postgres_and_original_citations(
         _assert_resumed_review(response.json(), checkpoint, prompts)
 
 
-def _publish_party_rules(client, path, headers, publisher):
+def _publish_party_rules(client, path, headers, publisher, rules):
     policies = []
-    for party, limit in [
-        ('contratante', 'mínimo de 40'),
-        ('contratada', 'máximo de 30'),
-    ]:
+    for party, limit, priority in rules:
         draft = client.post(
             f'{path}/policies',
             headers=headers,
             json={
-                'title': f'Pagamento · {party}',
+                'title': f'Pagamento · {party or "geral"}',
+                'precedence': priority,
                 'rule_key': 'pagamento',
                 'party': party,
                 'instruction': 'Verifique o prazo e a presença de penalidade.',
@@ -1579,17 +1577,19 @@ def _publish_party_rules(client, path, headers, publisher):
             f'/api/v1/policy-publication/{policy}/publish', headers=approval
         ).is_success
 
+    return policies
+
 
 def _party_response(calls):
     async def generate(_self, *, prompt, **_options):
         data = json.loads(prompt.split('\n', 1)[1])
         calls.append(data)
         policy, source = next(iter(data['sources'].items()))
-        principal, second, first, body = data['units']
-        assert data['annex_numbers'] == {
-            second['document']: 2,
-            first['document']: 1,
-        }
+        principal, *others, body = data['units']
+        assert data['annex_numbers'][body['document']] == 1
+        extra = [
+            unit for unit in others if unit['document'] != body['document']
+        ]
         assert 'penalidade pecuniária' in body['text']
         finding = 'máximo' in source
         return GeminiResponse(
@@ -1598,7 +1598,7 @@ def _party_response(calls):
                 'reason': 'O prazo excede 30 dias.'
                 if finding
                 else 'O prazo supera o mínimo.',
-                'citations': [principal, second, body],
+                'citations': [principal, *extra, body],
                 'sources': [{'source': policy, 'text': source}],
                 'replacement': {
                     'target': {**principal, 'text': '45 dias'},
@@ -1658,7 +1658,17 @@ def test_party_and_annexes_are_frozen_and_search_does_not_skip_rules(
         headers = _login(client, owner)
         workspace = _create(client, headers)
         path = f'{BASE}/{workspace}'
-        _publish_party_rules(client, path, headers, publisher)
+        buyer, seller = _publish_party_rules(
+            client,
+            path,
+            headers,
+            publisher,
+            [
+                ('contratante', 'mínimo de 40', 1),
+                ('contratada', 'máximo de 30', 1),
+            ],
+        )
+
         headers = _login(client, owner)
         inspection = _reversed_upload(client, path, headers, tmp_path)
         with _worker(dsn, tmp_path) as worker:
@@ -1698,3 +1708,49 @@ def test_party_and_annexes_are_frozen_and_search_does_not_skip_rules(
             'contratante.',
             'contratada.',
         ]
+
+        general, older = _publish_party_rules(
+            client,
+            path,
+            headers,
+            publisher,
+            [(None, 'mínimo de 10', 0), ('contratada', 'máximo de 60', 0)],
+        )
+        headers = _login(client, owner)
+        for selected, expected, targets in [
+            (buyer, 'not_applicable', []),
+            (seller, 'finding', [seller]),
+            (older, 'insufficient_evidence', []),
+            (None, 'finding', [seller, general]),
+        ]:
+            calls.clear()
+            body = {
+                'mode': 'focal' if selected else 'full',
+                'party': 'contratada',
+                'inspection_id': inspection,
+                'authorized_for_gemini': True,
+                'policy_id': selected,
+                'units': ['u000001', None, None] if selected else [],
+            }
+            row = _verify_review_status(
+                client,
+                path,
+                headers,
+                body,
+                lambda run_id: _queue_and_process_review(
+                    dsn, Settings(), run_id
+                ),
+            )
+            result = row['result']
+            assert row['provider_attempts'] == len(calls) == len(targets)
+            assert {call['rule']['reference'] for call in calls} == set(
+                targets
+            )
+            assert result['coverage'] == expected
+            if selected:
+                assert all(
+                    r['policy_id'] == selected for r in result['rule_results']
+                )
+                assert all(
+                    r['id'] == selected for r in result['not_evaluated_rules']
+                )

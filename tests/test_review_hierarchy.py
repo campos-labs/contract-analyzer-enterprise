@@ -186,7 +186,19 @@ def test_invalid_local_result_cannot_reach_global_stage():
 
 @pytest.mark.parametrize('mode', ['full', 'focal'])
 @pytest.mark.parametrize('route', ['direct', 'hierarchical'])
-def test_section_beyond_header_reaches_final_stage(mode, route):
+@pytest.mark.parametrize(
+    'interruption',
+    [
+        '§3 do Anexo II também se aplica.',
+        'Cláusula 3 do Anexo II define a exceção.',
+        '1.000,00 reais por mês.',
+        '18.1. Preço do serviço.',
+    ],
+)
+@pytest.mark.parametrize('cite', ['primary', 'attachment'])
+def test_section_beyond_header_reaches_final_stage(
+    mode, route, interruption, cite
+):
     principal = _doc(
         DocumentRole.PRIMARY,
         'Ver §18 do Anexo I.',
@@ -197,12 +209,13 @@ def test_section_beyond_header_reaches_final_stage(mode, route):
     annex = _doc(
         DocumentRole.ATTACHMENT,
         '§18. Prazo',
+        interruption,
         'Prazo de 30 dias.',
         '18.1 Exceções',
         '§19. Outro assunto',
     )
     other = replace(
-        _doc(DocumentRole.ATTACHMENT, '§18. Prazo de 90 dias.'),
+        _doc(DocumentRole.ATTACHMENT, '§18. Prazo de 90 dias.', '§3. Exceção'),
         reference='other',
         annex_number=2,
     )
@@ -210,7 +223,7 @@ def test_section_beyond_header_reaches_final_stage(mode, route):
     scope = plan_scope(documents, mode)
     assert not scope.limitations
     assert scope.dependencies[0].section == tuple(
-        ('attachment', f'u{i}') for i in (1, 2, 3)
+        ('attachment', f'u{i}') for i in (1, 2, 3, 4)
     )
     seen = []
 
@@ -229,7 +242,7 @@ def test_section_beyond_header_reaches_final_stage(mode, route):
                     'anchor': {'unit_id': 'u1'},
                 }
                 for doc in subset
-                if doc.reference == 'attachment' and 'u1' in doc.unit_ids
+                if doc.reference == cite and 'u1' in doc.unit_ids
             ],
         }
 
@@ -247,27 +260,36 @@ def test_section_beyond_header_reaches_final_stage(mode, route):
         graph.ainvoke({}, {'configurable': {'thread_id': 'section'}})
     )['result']
     assert result['route'] == route
-    assert ('attachment', 'u2') in seen
+    assert ('attachment', 'u3') in seen
+    if 'Anexo II' in interruption:
+        assert ('other', 'u2') in seen
     assert ('primary', 'u1') in seen
     if mode == 'focal' or route == 'hierarchical':
         assert ('other', 'u1') not in seen
-        assert ('attachment', 'u4') not in seen
+        assert ('attachment', 'u5') not in seen
 
 
 def test_numbering_requires_unique_non_contradictory_labels():
     assert annex_numbers(['Anexo II. B', 'Anexo I. A'], ()) == (2, 1)
+    assert annex_numbers(['Anexo Técnico', 'Anexo Comercial'], (2, 1)) == (
+        2,
+        1,
+    )
     assert annex_numbers(['B', 'A'], (2, 1)) == (2, 1)
     for labels, confirmation in [
         (['A', 'B'], ()),
         (['Anexo I', 'Anexo I'], ()),
         (['Anexo II'], (1,)),
+        (['Anexo IX'], (1,)),
+        (['Anexo 0'], (1,)),
     ]:
         with pytest.raises(ValueError, match='Anexo'):
             annex_numbers(labels, confirmation)
 
 
-def test_old_checkpoint_cannot_run_a_different_plan():
-    snapshot = {'workflow_version': 1, 'model': {}}
+@pytest.mark.parametrize('version', [1, 2])
+def test_old_checkpoint_cannot_run_a_different_plan(version):
+    snapshot = {'workflow_version': version, 'model': {}}
     result = asyncio.run(
         workflow.execute(None, None, {'snapshot': snapshot}, None)
     )
@@ -279,3 +301,19 @@ def test_legacy_terms_require_republication_before_any_provider_call():
     result = asyncio.run(workflow._rule_result(None, None, (), rule, {}))
     assert result['coverage'] == 'insufficient_evidence'
     assert 'republique' in result['reason']
+
+
+def test_unresolved_descriptive_reference_does_not_cut_off_section():
+    docs = (
+        _doc(DocumentRole.PRIMARY, 'Anexo I §18', selected=('u1',)),
+        _doc(
+            DocumentRole.ATTACHMENT,
+            '§18. Prazo',
+            '§3 do Anexo Técnico se aplica.',
+            'Prazo de 30 dias.',
+        ),
+    )
+    scope = plan_scope(docs, 'focal')
+    assert ('attachment', 'u3') in scope.included
+    assert scope.dependencies[-1].target is None
+    assert scope.limitations
