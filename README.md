@@ -179,11 +179,16 @@ Para encerrar a pilha e continuar com os mesmos volumes na próxima execução:
 docker compose down
 ```
 
-### Portal de revisão focal
+### Portal de revisão contratual
 
 Configure `APP_REVIEW_PUBLISHER_USERNAME` com o nome da conta que pode
 publicar e retirar regras. Forneça `APP_GEMINI_API_KEY` ao worker para
-habilitar o Hydrogen. Use apenas documentos autorizados para envio ao
+habilitar o Gemini. `APP_GEMINI_MODEL` seleciona o modelo congelado nas
+novas execuções. O padrão é `gemini-4-hydrogen`, com `gemini-4-neon` e
+`gemini-4-carbon` disponíveis para avaliação. `APP_REVIEW_INPUT_BYTE_LIMIT`
+limita o contexto por etapa (3.000–18.000 bytes) e `APP_REVIEW_MAX_CALLS`
+limita as tentativas por revisão (1–18). O padrão usa os limites superiores.
+Use apenas documentos autorizados para envio ao
 provider. Para uma demonstração, prefira DOCX sintéticos.
 
 1. Crie as contas `revisor` e `publicador` com o comando
@@ -192,14 +197,54 @@ provider. Para uma demonstração, prefira DOCX sintéticos.
 2. Como revisor, crie um workspace, envie o principal e o anexo e salve
    o rascunho com instrução, texto da fonte e vigência.
 3. Em outra sessão do navegador, entre como publicador e publique a
-   versão. Volte ao workspace, selecione um trecho de cada documento e
-   solicite a análise FOCAL.
+   versão. Volte ao workspace e escolha **FULL** para avaliar as regras
+   do workspace ou **FOCAL** para selecionar a regra e o trecho inicial.
+   Confira a parte representada e os números contratuais dos anexos.
+   O portal sugere a numeração pelo título inicial. Informe números
+   distintos de 1 a 8 quando o título não identificar os arquivos.
+   O número, a revisão e o hash ficam congelados juntos. A API recebe
+   `annexes` na ordem de upload (por exemplo, `[2, 1]`). Um anexo único
+   sem título numerado assume 1 por padrão. Conflitos com o título,
+   duplicatas ou múltiplos anexos sem identificação impedem o envio.
 4. Em **Resultados de revisão**, abra a execução para consultar a
    conclusão, as citações e uma substituição, quando houver.
 
+Remissões como `Anexo I §18` e `§18 do Anexo I` incluem o corpo,
+subitens decimais e texto de tabelas simples até a próxima seção de
+mesmo nível ou superior. A consolidação recupera esses trechos originais.
+Destinos ausentes, repetidos, incompletos ou acima do orçamento impedem
+uma conclusão semântica segura. Formatos livres, numeração automática e
+limites implícitos de seção exigem conferência. A cobertura global continua
+parcial se houver limitações, mesmo com cálculos independentes concluídos.
+
+A parte (`party`) pode ser `contratante` ou `contratada`. Regras sem parte
+valem para ambas. Sem a seleção, políticas específicas ficam pendentes.
+O campo `applicable_term` serve para localizar ocorrências por palavra
+ou frase, sem excluir uma regra por ausência de texto. A busca normaliza
+espaços e Unicode em cópia, preservando as citações originais.
+
+Para versões de uma regra da mesma parte, use a mesma chave. A maior
+precedência vigente prevalece. Empates ficam pendentes de resolução. O
+registro de publicação, a janela de vigência e a alçada aparecem na
+avaliação. A API aceita verificações determinísticas estruturadas no campo
+`check` da regra, com alvos exatos no recorte e cadastro homologado.
+Em `document_position`, 0 identifica o principal e 1 a 8 o número
+contratual do anexo. Regras do fluxo 1 com filtro textual ou verificação
+estruturada exigem revisão e republicação para evitar uma troca silenciosa
+de alvo ou de aplicabilidade.
+No FOCAL, somente a versão selecionada pode ser avaliada. Se ela perder
+precedência ou pertencer à outra parte, nenhuma substituta é acionada.
+Quantidades como `1.500 unidades` continuam no corpo da seção. Para
+referenciar uma seção com essa numeração, use um título inequívoco
+como `§1.500. Capacidade` ou `1.500. Capacidade`.
+Conclua jobs pendentes antes da atualização para o fluxo 4. Resultados
+anteriores continuam legíveis. Execuções com versão incompatível ficam
+indisponíveis e precisam ser solicitadas novamente.
+
 Para comparar evidências, use um principal sintético com prazo de 45 dias
 para o Serviço A e uma fonte de 30 dias que permita exceções contratuais.
-Crie duas variantes de anexo com a exceção para A ou B. Após a retirada
+Crie duas variantes de anexo com a exceção para A ou B sob a seção
+`§2`. Após a retirada
 da fonte, uma nova execução deve indicar evidência insuficiente e zero
 tentativas do modelo. As execuções anteriores continuam no histórico.
 

@@ -72,6 +72,9 @@ def test_invalid_log_level_prevents_startup(monkeypatch):
         ('worker_reaper_interval_seconds', 3, 10),
         ('inspection_max_attempts', 3, 1),
         ('inspection_retry_delay_seconds', 5, 0),
+        ('gemini_model', 'gemini-4-hydrogen', 'gemini-4-neon'),
+        ('review_input_byte_limit', 18_000, 6350),
+        ('review_max_calls', 18, 3),
     ],
 )
 def test_operational_settings_read_environment(
@@ -105,6 +108,8 @@ def test_operational_settings_read_environment(
         ('password_min_length', '257', 'password_min_length'),
         ('password_min_length', '14', 'password_min_length'),
         ('password_check_concurrency', '-1', 'password_check_concurrency'),
+        ('review_input_byte_limit', '18001', 'review_input_byte_limit'),
+        ('review_max_calls', '0', 'review_max_calls'),
         ('db_pool_max_size', '0', 'db_pool_max_size'),
         ('db_pool_min_size', '6', 'db_pool_min_size.*db_pool_max_size'),
         (

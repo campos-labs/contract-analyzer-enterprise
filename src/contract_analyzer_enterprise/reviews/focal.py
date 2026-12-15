@@ -13,6 +13,8 @@ from ..documents.opc import PackageError
 from ..documents.storage import StorageError
 from ..jobs import enqueue_focal
 from ..settings import Settings
+from . import workflow
+from .context import Mode, annex_numbers
 from .gemini import GeminiAdapter, GeminiError
 from .semantic import (
     PROMPT_VERSION,
@@ -42,9 +44,12 @@ class FocalCommand:
     workspace_id: UUID
     user_id: UUID
     inspection_id: UUID
-    policy_id: UUID
+    policy_id: UUID | None
     key: UUID
-    units: tuple[str, ...]
+    units: tuple[str | None, ...]
+    mode: Mode | None = None
+    annexes: tuple[int, ...] = ()
+    party: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,7 +59,20 @@ class Attempt:
     number: int
 
 
-async def schedule(pool, queue, command: FocalCommand) -> UUID:
+async def schedule(
+    pool, queue, command: FocalCommand, *, settings: Settings
+) -> UUID:
+    if not command.mode and (command.party or command.annexes):
+        raise FocalConflict('Informe o modo para definir parte ou anexos.')
+    if command.mode == 'full':
+        if command.units or command.policy_id is not None:
+            raise FocalConflict(
+                'No FULL, o workspace define os documentos e regras.'
+            )
+    elif not command.units or command.policy_id is None:
+        raise FocalConflict(
+            'Selecione uma regra e os trechos da revisão focal.'
+        )
     async with pool.connection() as connection:
         cursor = await connection.execute(
             """
@@ -71,7 +89,10 @@ async def schedule(pool, queue, command: FocalCommand) -> UUID:
             raise workspaces.WorkspaceNotFound
         cursor = await connection.execute(
             """
-            SELECT id, policy_id, scope FROM cae_domain.focal_runs
+            SELECT id, policy_id, scope, snapshot->>'mode' AS mode,
+                   snapshot->>'party' AS party,
+                   snapshot->'confirmed_annexes' AS annexes
+            FROM cae_domain.focal_runs
             WHERE inspection_id = %s AND idempotency_key = %s
             """,
             (command.inspection_id, command.key),
@@ -81,6 +102,9 @@ async def schedule(pool, queue, command: FocalCommand) -> UUID:
             if (
                 previous['policy_id'] != command.policy_id
                 or previous['scope'] != scope
+                or previous['mode'] != command.mode
+                or previous['party'] != command.party
+                or tuple(previous['annexes'] or ()) != command.annexes
             ):
                 raise FocalConflict('Chave reutilizada em outra revisão.')
             return previous['id']
@@ -89,8 +113,12 @@ async def schedule(pool, queue, command: FocalCommand) -> UUID:
             or inspection['version'] != inspection['current_version']
         ):
             raise FocalConflict('A inspeção corrente precisa estar concluída.')
-        _validate_scope(inspection['report'], scope)
-        policy = await _policy_snapshot(connection, command)
+        if command.mode != 'full':
+            _validate_scope(
+                inspection['report'],
+                scope,
+                allow_omitted_annexes=command.mode == 'focal',
+            )
         revisions = await workspaces._revisions(
             connection, command.inspection_id
         )
@@ -99,10 +127,28 @@ async def schedule(pool, queue, command: FocalCommand) -> UUID:
                 {**revision, 'id': str(revision['id'])}
                 for revision in revisions
             ],
-            'policy': policy,
-            'model': _MODEL,
+            'model': {**_MODEL, 'id': settings.gemini_model},
             'as_of': datetime.now(UTC).date().isoformat(),
         }
+        if command.mode is None:
+            snapshot['policy'] = await _policy_snapshot(connection, command)
+            if (
+                snapshot['policy']['party']
+                or snapshot['policy']['check_definition']
+            ):
+                raise FocalConflict(
+                    'Use o modo FOCAL ou FULL para esta regra.'
+                )
+        else:
+            _bind_annexes(snapshot, inspection['report'], command)
+            snapshot['model']['input_byte_limit'] = (
+                settings.review_input_byte_limit
+            )
+            snapshot.update(
+                await _workflow_snapshot(
+                    connection, command, snapshot['as_of'], settings
+                )
+            )
         run_id = uuid4()
         job_id = await enqueue_focal(queue, connection, run_id)
         await connection.execute(
@@ -126,11 +172,40 @@ async def schedule(pool, queue, command: FocalCommand) -> UUID:
         return run_id
 
 
-def _validate_scope(report: dict, scope: list[str]) -> None:
+def _bind_annexes(snapshot, report, command):
+    titles = [
+        next(
+            (
+                view['text']
+                for unit in entry['document']['units']
+                if (view := unit['proposed_view'])
+                and view['text'].strip()
+                and view['complete']
+            ),
+            '',
+        )
+        for entry in report['documents'][1:]
+    ]
+    try:
+        numbers = annex_numbers(titles, command.annexes)
+    except ValueError as error:
+        raise FocalConflict(str(error)) from error
+    snapshot.update(party=command.party, confirmed_annexes=command.annexes)
+    for row, number in zip(snapshot['documents'][1:], numbers, strict=True):
+        row['annex_number'] = number
+
+
+def _validate_scope(
+    report: dict, scope: list[str | None], *, allow_omitted_annexes: bool
+) -> None:
     documents = report['documents']
     if len(documents) != len(scope):
         raise FocalConflict('Selecione um trecho de cada documento.')
+    if not scope[0]:
+        raise FocalConflict('Selecione um trecho no contrato principal.')
     for entry, selected in zip(documents, scope, strict=True):
+        if selected is None and allow_omitted_annexes:
+            continue
         if not any(
             unit['id'] == selected
             and (view := unit['proposed_view'])
@@ -146,8 +221,10 @@ def _validate_scope(report: dict, scope: list[str]) -> None:
 async def _policy_snapshot(connection, command: FocalCommand) -> dict:
     cursor = await connection.execute(
         """
-        SELECT title, instruction, source_text, valid_from, valid_until,
-               author_id, publisher_id, published_at, withdrawn_at
+        SELECT id, title, instruction, source_text, valid_from, valid_until,
+               author_id, publisher_id, published_at, withdrawn_at,
+               rule_key, precedence, applicable_term, party,
+               decision_authority, check_definition, policy_version
         FROM cae_domain.focal_policies
         WHERE workspace_id = %s AND id = %s
         """,
@@ -156,6 +233,10 @@ async def _policy_snapshot(connection, command: FocalCommand) -> dict:
     policy = await cursor.fetchone()
     if policy is None or policy['published_at'] is None:
         raise FocalConflict('Selecione uma versão publicada da regra.')
+    return _freeze_policy(policy)
+
+
+def _freeze_policy(policy: dict) -> dict:
     return {
         key: value.isoformat()
         if isinstance(value, date)
@@ -163,6 +244,96 @@ async def _policy_snapshot(connection, command: FocalCommand) -> dict:
         if isinstance(value, UUID)
         else value
         for key, value in policy.items()
+    }
+
+
+def _current_rules(
+    policies: list[dict], as_of: str
+) -> tuple[list[dict], list[dict]]:
+    selected = []
+    excluded = []
+    groups = {}
+    for row in policies:
+        if (
+            row['valid_from'] > as_of
+            or row['valid_until']
+            and row['valid_until'] <= as_of
+        ):
+            excluded.append({
+                'id': row['id'],
+                'title': row['title'],
+                'reason': 'outside_validity',
+            })
+        else:
+            groups.setdefault(
+                (row['rule_key'] or row['id'], row.get('party')), []
+            ).append(row)
+    for versions in groups.values():
+        priority = max(row['precedence'] for row in versions)
+        highest = [row for row in versions if row['precedence'] == priority]
+        if len(highest) == 1:
+            selected.extend(highest)
+        for row in versions:
+            if row not in selected:
+                reason = (
+                    'precedence_conflict'
+                    if row in highest
+                    else 'lower_precedence'
+                )
+                excluded.append({
+                    'id': row['id'],
+                    'title': row['title'],
+                    'reason': reason,
+                })
+    return selected, excluded
+
+
+async def _workflow_snapshot(connection, command, as_of, settings: Settings):
+    choice = (
+        await _policy_snapshot(connection, command)
+        if command.policy_id
+        else None
+    )
+    selector = choice['rule_key'] if choice else None
+    if choice and not selector:
+        candidates = [choice]
+    else:
+        cursor = await connection.execute(
+            """
+            SELECT id, title, instruction, source_text,
+                   valid_from, valid_until, author_id, publisher_id,
+                   published_at, withdrawn_at, rule_key, precedence,
+                   applicable_term, party, decision_authority,
+                   check_definition, policy_version
+            FROM cae_domain.focal_policies
+            WHERE workspace_id = %s AND published_at IS NOT NULL
+              AND (%s::text IS NULL OR rule_key = %s)
+            ORDER BY id
+            """,
+            (command.workspace_id, selector, selector),
+        )
+        candidates = [_freeze_policy(row) for row in await cursor.fetchall()]
+    policies, excluded = _current_rules(candidates, as_of)
+    if choice:
+        # A precedência exige comparar versões, mas só a solicitada
+        # pertence ao recorte, mesmo quando ela for inelegível.
+        policies = [row for row in policies if row['id'] == choice['id']]
+        excluded = [row for row in excluded if row['id'] == choice['id']]
+    return {
+        'mode': command.mode,
+        'workflow_version': workflow.WORKFLOW_VERSION,
+        'policies': policies,
+        'not_evaluated_rules': excluded,
+        'budget': {
+            'max_calls': settings.review_max_calls,
+            'max_input_tokens': (settings.review_input_byte_limit + 512)
+            * settings.review_max_calls,
+            'max_output_tokens': _MODEL['max_output_tokens']
+            * settings.review_max_calls,
+            'max_milliseconds': _MODEL['timeout_seconds']
+            * 1000
+            * settings.review_max_calls,
+        },
     }
 
 
@@ -234,7 +405,10 @@ async def process(
     if run is None:
         return
     try:
-        result = await _evaluate(pool, settings, run, attempt)
+        if run['snapshot'].get('mode'):
+            result = await workflow.execute(pool, settings, run, attempt)
+        else:
+            result = await _evaluate(pool, settings, run, attempt)
     except PackageError, StorageError, OSError:
         result = {
             'coverage': 'unavailable',
@@ -337,8 +511,11 @@ async def read(pool, workspace_id: UUID, user_id: UUID, run_id: UUID) -> dict:
         cursor = await connection.execute(
             """
             SELECT r.id, r.provider_attempts, r.result, r.scope, i.version,
+                   r.snapshot->>'mode' AS mode,
                    r.snapshot->'model' AS model,
+                   r.snapshot->'budget' AS budget,
                    r.snapshot->'documents' AS documents,
+                   r.snapshot->>'party' AS party,
                    CASE WHEN r.result IS NOT NULL THEN 'complete'
                         WHEN j.status = 'todo' THEN 'queued'
                         WHEN j.status = 'doing' THEN 'running'
@@ -354,4 +531,17 @@ async def read(pool, workspace_id: UUID, user_id: UUID, run_id: UUID) -> dict:
         row = await cursor.fetchone()
         if row is None:
             raise workspaces.WorkspaceNotFound
+        if row['mode']:
+            cursor = await connection.execute(
+                """
+                SELECT stage, job_attempt, input_tokens, output_tokens,
+                       milliseconds, reserved_input_tokens,
+                       reserved_output_tokens, reserved_milliseconds,
+                       completed_at IS NOT NULL AS completed
+                FROM cae_domain.review_provider_calls
+                WHERE run_id = %s ORDER BY id
+                """,
+                (run_id,),
+            )
+            row['calls'] = await cursor.fetchall()
         return row

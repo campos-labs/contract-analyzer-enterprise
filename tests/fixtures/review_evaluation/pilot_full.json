@@ -1,0 +1,134 @@
+{
+  "schema_version": 1,
+  "as_of": "2026-12-10",
+  "padding": {
+    "format": "Registro {suffix}-{ordinal}. {body}",
+    "ordinal_start": 1,
+    "ordinal_width": 4,
+    "reset": "per_document",
+    "cycle": "indexed",
+    "bodies": [
+      "O índice administrativo registra o tema, o responsável e a revisão de cada formulário. A equipe registra correções do índice com a data da alteração e a identificação da pasta.",
+      "As atas administrativas usam um cabeçalho com o nome da equipe e os nomes dos participantes. O catálogo de atas agrupa os documentos por tema para facilitar consultas.",
+      "A lista de arquivos registra o tipo, o código e o formato do documento. A organização das pastas de apoio segue os assuntos da lista e facilita localizar documentos em reuniões.",
+      "A equipe de apoio mantém a relação de formulários administrativos usados no projeto. O título, a área responsável e o código do formulário fazem parte do catálogo interno."
+    ]
+  },
+  "cases": [
+    {
+      "id": "document_delivery_exception_coherent",
+      "run": {
+        "mode": "full",
+        "input_byte_limit": 6350
+      },
+      "input": {
+        "documents": [
+          {
+            "id": "principal",
+            "role": "principal",
+            "entries": [
+              {
+                "id": "title",
+                "text": "Contrato sintético VD-204. Serviço de documentação de visitas."
+              },
+              {
+                "id": "delivery",
+                "text": "O relatório mensal do contrato VD-204 será entregue em até 5 dias úteis, conforme Anexo I §4."
+              },
+              {
+                "kind": "padding",
+                "count": 10,
+                "suffix": "VD"
+              }
+            ]
+          },
+          {
+            "id": "anexo-a",
+            "role": "anexo",
+            "entries": [
+              {
+                "id": "title",
+                "text": "Anexo I. Rotinas documentais do contrato VD-204."
+              },
+              {
+                "kind": "padding",
+                "count": 10,
+                "suffix": "VA"
+              },
+              {
+                "id": "exception",
+                "text": "§4. O prazo excepcional de até 5 dias úteis se aplica expressamente ao relatório mensal do contrato VD-204."
+              }
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "id": "ENTREGA",
+            "version": "2026.1",
+            "instruction": "Verificar o prazo de entrega do relatório mensal. Quando houver remissão ao anexo, conferir se a exceção autoriza o prazo para o relatório e o contrato da cláusula principal.",
+            "required_sources": [
+              "S-ENTREGA"
+            ]
+          }
+        ],
+        "sources": [
+          {
+            "id": "S-ENTREGA",
+            "version": "2026.1",
+            "text": "O prazo regular de entrega do relatório mensal é de até 3 dias úteis. Admite-se prazo de até 5 dias úteis quando o anexo autorizar expressamente a exceção para o relatório e o contrato em análise.",
+            "status": "published",
+            "valid_from": "2026-01-01",
+            "valid_until": "2027-12-31"
+          }
+        ]
+      },
+      "expected": {
+        "route": "hierarchical",
+        "blocks": 2,
+        "provider_calls": 3,
+        "stages": [
+          {
+            "id": "block-0",
+            "documents": ["principal"]
+          },
+          {
+            "id": "block-1",
+            "documents": ["anexo-a"]
+          },
+          {
+            "id": "global",
+            "documents": ["principal", "anexo-a"]
+          }
+        ],
+        "evaluations": [
+          {
+            "rule": "ENTREGA",
+            "status": "compliant",
+            "material": true,
+            "evidence": [
+              {
+                "document": "principal",
+                "unit": "delivery",
+                "quote": "O relatório mensal do contrato VD-204 será entregue em até 5 dias úteis, conforme Anexo I §4."
+              },
+              {
+                "document": "anexo-a",
+                "unit": "exception",
+                "quote": "O prazo excepcional de até 5 dias úteis se aplica expressamente ao relatório mensal do contrato VD-204."
+              }
+            ],
+            "source_versions": [
+              {
+                "id": "S-ENTREGA",
+                "version": "2026.1"
+              }
+            ]
+          }
+        ],
+        "findings": 0,
+        "proposals": 0
+      }
+    }
+  ]
+}
