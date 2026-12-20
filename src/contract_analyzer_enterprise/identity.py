@@ -385,11 +385,46 @@ async def logout(request: Request, session: _MutationSession) -> Response:
     return response
 
 
+def _assign_approver(settings, username, workspace, grant):
+    with psycopg.connect(settings.database_url) as connection:
+        row = connection.execute(
+            """
+            SELECT u.id FROM cae_domain.workspaces w
+            JOIN cae_domain.users u ON u.username = %s
+            WHERE w.id = %s AND w.owner_id <> u.id
+            FOR UPDATE OF w
+            """,
+            (username, workspace),
+        ).fetchone()
+        if not row:
+            raise SystemExit('Informe um workspace e uma conta distinta.')
+        if grant:
+            connection.execute(
+                'INSERT INTO cae_domain.workspace_approvers '
+                '(workspace_id, user_id) VALUES (%s, %s) '
+                'ON CONFLICT DO NOTHING',
+                (workspace, row[0]),
+            )
+        else:
+            connection.execute(
+                'DELETE FROM cae_domain.workspace_approvers '
+                'WHERE workspace_id = %s AND user_id = %s',
+                (workspace, row[0]),
+            )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description='Provisionar conta local.')
-    parser.add_argument('command', choices=['create-user'])
+    parser.add_argument(
+        'command', choices=['create-user', 'grant-approver', 'revoke-approver']
+    )
     parser.add_argument('username')
+    parser.add_argument('workspace', nargs='?', type=UUID)
     args = parser.parse_args()
+    if (args.command == 'create-user') == bool(args.workspace):
+        parser.error(
+            'Informe o workspace somente para atribuir ou revogar alçada.'
+        )
     settings = Settings()
     if not settings.database_url:
         parser.error('Configure APP_DATABASE_URL.')
@@ -397,6 +432,15 @@ def main() -> None:
         username = _normalize_username(args.username)
     except ValueError as error:
         parser.error(str(error))
+    if args.workspace:
+        _assign_approver(
+            settings,
+            username,
+            args.workspace,
+            args.command == 'grant-approver',
+        )
+        print('Alçada atualizada.')
+        return
     password = getpass('Senha: ')
     minimum = settings.password_min_length
     if not minimum <= len(password) <= MAX_PASSWORD_LENGTH:

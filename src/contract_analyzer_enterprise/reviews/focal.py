@@ -13,8 +13,9 @@ from ..documents.opc import PackageError
 from ..documents.storage import StorageError
 from ..jobs import enqueue_focal
 from ..settings import Settings
-from . import workflow
+from . import continuity, workflow
 from .context import Mode, annex_numbers
+from .decisions import review_digest
 from .gemini import GeminiAdapter, GeminiError
 from .semantic import (
     PROMPT_VERSION,
@@ -288,6 +289,24 @@ def _current_rules(
     return selected, excluded
 
 
+async def published_rules(connection, workspace_id, selector=None):
+    cursor = await connection.execute(
+        """
+        SELECT id, title, instruction, source_text,
+               valid_from, valid_until, author_id, publisher_id,
+               published_at, withdrawn_at, rule_key, precedence,
+               applicable_term, party, decision_authority,
+               check_definition, policy_version
+        FROM cae_domain.focal_policies
+        WHERE workspace_id = %s AND published_at IS NOT NULL
+          AND (%s::text IS NULL OR rule_key = %s)
+        ORDER BY id
+        """,
+        (workspace_id, selector, selector),
+    )
+    return [_freeze_policy(row) for row in await cursor.fetchall()]
+
+
 async def _workflow_snapshot(connection, command, as_of, settings: Settings):
     choice = (
         await _policy_snapshot(connection, command)
@@ -298,21 +317,9 @@ async def _workflow_snapshot(connection, command, as_of, settings: Settings):
     if choice and not selector:
         candidates = [choice]
     else:
-        cursor = await connection.execute(
-            """
-            SELECT id, title, instruction, source_text,
-                   valid_from, valid_until, author_id, publisher_id,
-                   published_at, withdrawn_at, rule_key, precedence,
-                   applicable_term, party, decision_authority,
-                   check_definition, policy_version
-            FROM cae_domain.focal_policies
-            WHERE workspace_id = %s AND published_at IS NOT NULL
-              AND (%s::text IS NULL OR rule_key = %s)
-            ORDER BY id
-            """,
-            (command.workspace_id, selector, selector),
+        candidates = await published_rules(
+            connection, command.workspace_id, selector
         )
-        candidates = [_freeze_policy(row) for row in await cursor.fetchall()]
     policies, excluded = _current_rules(candidates, as_of)
     if choice:
         # A precedência exige comparar versões, mas só a solicitada
@@ -416,10 +423,26 @@ async def process(
         }
     async with pool.connection() as connection:
         if await _lock_run(connection, run_id, attempt) is not None:
-            await connection.execute(
-                'UPDATE cae_domain.focal_runs SET result = %s WHERE id = %s',
-                (Jsonb(result), run_id),
+            waiting = any(
+                row['coverage'] == 'finding'
+                for row in result.get('rule_results', [])
             )
+            digest = review_digest(run, result) if waiting else None
+            await connection.execute(
+                """
+                UPDATE cae_domain.focal_runs
+                SET result = %s, review_digest = %s, continuity_status = %s
+                WHERE id = %s
+                """,
+                (
+                    Jsonb(result),
+                    digest,
+                    'waiting' if waiting else None,
+                    run_id,
+                ),
+            )
+            if waiting:
+                await continuity.wait_for_decisions(connection, run_id)
 
 
 async def _evaluate(pool, settings, run, attempt) -> dict:

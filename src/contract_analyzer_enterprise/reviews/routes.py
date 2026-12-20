@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, StringConstraints
 
 from .. import workspaces
 from ..identity import require_mutation_user, require_user
-from . import focal
+from . import decision_routes, focal
 from .rule_checks import Checks
 
 
@@ -26,6 +26,7 @@ def _private(response: Response) -> None:
 
 
 router = APIRouter(prefix='/api/v1', dependencies=[Depends(_private)])
+router.include_router(decision_routes.router)
 Reader = Annotated[UUID, Depends(require_user)]
 Writer = Annotated[UUID, Depends(require_mutation_user)]
 UnitId = Annotated[
@@ -251,6 +252,15 @@ async def change_publication(
     async with state.pool.connection() as connection:
         await _publisher(
             connection, user, state.settings.review_publisher_username
+        )
+        # Mesma ordem de locks da decisão. Uma publicação concorrente
+        # não pode trocar a precedência durante a validação de alçada.
+        await connection.execute(
+            'SELECT id FROM cae_domain.workspaces WHERE id = '
+            '(SELECT workspace_id FROM cae_domain.focal_policies '
+            'WHERE id = %s) '
+            'FOR UPDATE',
+            (policy_id,),
         )
         if action == 'publish':
             result = await connection.execute(
