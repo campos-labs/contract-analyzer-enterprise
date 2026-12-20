@@ -105,6 +105,8 @@ async function loadWorkspace(id) {
   const generation = ++state.generation;
   state.inspection = null;
   $('review').reset();
+  $('word-events').hidden = true;
+  $('word-events-list').replaceChildren();
   $('workspace-content').hidden = true;
   $('review-section').hidden = true;
   $('review-history').hidden = true;
@@ -114,6 +116,7 @@ async function loadWorkspace(id) {
   const [workspace, policies] = await Promise.all([api(root), api(root + '/policies')]);
   if (generation !== state.generation) return;
   state.workspace = workspace;
+  $('workspace-id').textContent = id;
   $('workspace-content').hidden = false;
   await loadHistory(root, generation);
   if (generation !== state.generation) return;
@@ -131,8 +134,29 @@ async function loadWorkspace(id) {
     if (inspection.report) {
       state.inspection = inspection;
       showScope(inspection.report.documents);
+      showWordEvents(inspection.report.documents);
     }
   });
+}
+
+function showWordEvents(documents) {
+  const kinds = {comment: 'Comentário', insert: 'Inserção', delete: 'Exclusão'};
+  const parent = $('word-events-list');
+  documents.forEach(({document}, index) => {
+    if (!document.events?.length && !document.limitations?.length) return;
+    append(parent, 'h3', index ? 'Arquivo ' + index : 'Principal');
+    if (document.limitations?.length) {
+      append(parent, 'p', 'A inspeção deste arquivo tem limitações. Confira o original.');
+    }
+    for (const event of document.events || []) {
+      const detail = append(parent, 'details', '');
+      const author = event.author || 'Autoria não informada';
+      const unit = event.ranges[0]?.unit_id;
+      append(detail, 'summary', [kinds[event.kind], author, unit].filter(Boolean).join(' · '));
+      append(detail, 'blockquote', event.before || event.after);
+    }
+  });
+  $('word-events').hidden = !parent.childElementCount;
 }
 
 function showScope(documents) {
@@ -236,6 +260,8 @@ function showReview(row) {
   }
   const rules = outcome.rule_results;
   if (!rules) { showOutcome(parent, row, outcome); return; }
+  const decisions = append(parent, 'div', '');
+  const cards = new Map();
   for (const rule of rules) {
     const card = append(parent, 'section', '');
     append(card, 'h4', rule.title + ' · ' + states[rule.coverage]);
@@ -245,7 +271,9 @@ function showReview(row) {
       append(card, 'p', rule.blocks + ' blocos revisados · ' + rule.original_units_in_consolidation.length + ' trechos originais na consolidação');
     }
     showOutcome(card, row, rule);
+    if (rule.coverage === 'finding') cards.set(rule.policy_id, card);
   }
+  if (cards.size) openDecisions(decisions, workspacePath() + '/reviews/' + row.id, cards);
   const excluded = {
     outside_validity: 'fora da vigência', lower_precedence: 'versão de menor precedência',
     precedence_conflict: 'conflito de precedência',
@@ -270,15 +298,17 @@ function showUnits(parent, documents, units, title) {
   }
 }
 
-function showOutcome(parent, row, outcome) {
+function showOutcome(parent, row, outcome, allowDownloads = true) {
   append(parent, 'p', outcome.reason);
   for (const citation of outcome.evidence || []) {
     const doc = row.documents.find((document) => document.id === citation.document_reference);
     const number = doc.annex_number ?? doc.position;
     const label = number === 0 ? 'Principal' : 'Anexo ' + number;
     append(parent, 'h4', label + ' · ' + citation.anchor.unit_id);
-    const link = append(parent, 'a', 'Baixar original');
-    link.href = '/api/v1' + workspacePath() + '/documents/' + citation.document_reference + '/original';
+    if (allowDownloads) {
+      const link = append(parent, 'a', 'Baixar original');
+      link.href = '/api/v1' + workspacePath() + '/documents/' + citation.document_reference + '/original';
+    }
     append(parent, 'blockquote', citation.anchor.text);
   }
   for (const citation of outcome.sources || []) {
@@ -320,7 +350,7 @@ async function signedIn(session) {
   $('access').hidden = true;
   $('portal').hidden = false;
   $('account').textContent = session.username;
-  await Promise.all([loadWorkspaces(), loadPublication()]);
+  await Promise.all([loadWorkspaces(), loadPublication(), loadInbox()]);
 }
 
 submit('login', async (data, form) => {

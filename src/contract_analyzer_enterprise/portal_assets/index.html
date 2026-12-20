@@ -7,6 +7,7 @@
   <title>Revisão contratual · Campos Labs</title>
   <link rel="stylesheet" href="{{ url_for('portal-assets', path='portal.css').path }}">
   <script defer src="{{ url_for('portal-assets', path='vendor/htmx-2.0.11.min.js').path }}" integrity="sha384-2OatzQy1H+Zd/IIrjr1TcuDGqLXeHhbooAyJY1KdQMKnr4LZ22k31GBLdYKHmVjg"></script>
+  <script defer src="{{ url_for('portal-assets', path='decisions.js').path }}"></script>
   <script defer src="{{ url_for('portal-assets', path='portal.js').path }}"></script>
 </head>
 <body>
@@ -23,6 +24,11 @@
     </section>
     <div id="portal" hidden>
       <div class="account"><span id="account"></span><button type="button" id="logout" class="secondary">Sair</button></div>
+      <section id="decision-inbox" hidden>
+        <h2>Revisões sob sua responsabilidade</h2>
+        <label>Abrir revisão <select id="inbox-picker"></select></label>
+        <article id="inbox-result" hidden></article>
+      </section>
       <section id="publisher" hidden>
         <h2>Publicação de regras</h2>
         <div id="publication-list"></div>
@@ -38,12 +44,18 @@
       <div id="workspace-content" hidden>
         <section>
           <h2>Documentos</h2>
+          <details><summary>Identificador para atribuir responsável</summary><code id="workspace-id"></code></details>
           <form id="upload">
             <label>Contrato principal <input name="principal" type="file" accept=".docx" required></label>
             <label>Anexos <input name="anexos" type="file" accept=".docx" multiple></label>
             <button>Enviar para inspeção</button>
           </form>
           <p id="inspection-status" aria-live="polite"></p>
+          <details id="word-events" hidden>
+            <summary>Comentários e alterações do Word</summary>
+            <p>Eventos disponíveis nesta versão. A autoria declarada no arquivo não comprova aprovação.</p>
+            <div id="word-events-list"></div>
+          </details>
         </section>
         <section>
           <h2>Regra e fonte</h2>

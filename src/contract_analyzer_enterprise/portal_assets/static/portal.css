@@ -32,3 +32,30 @@ blockquote { margin: .5rem 0; border-left: 3px solid #8290a5; padding-left: .8re
 ins, del { display: block; padding: .4rem .8rem; white-space: pre-wrap; }
 ins { background: #e1f5e9; }
 del { background: #fae8ec; }
+
+summary { cursor: pointer; color: #174581; font-weight: 600; }
+#word-events details { margin: .4rem 0; }
+#word-events, #inbox-result { overflow-wrap: anywhere; }
+section, form, label, select { min-width: 0; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.decision-summary {
+  display: flex; align-items: center; justify-content: space-between; gap: .75rem;
+  flex-wrap: wrap; background: #e9f2ff; padding: .75rem 1rem;
+  margin: 1rem 0; border-radius: .5rem;
+}
+.decision-summary button { font-size: .9rem; padding: .3rem .65rem; }
+.decision-panel { border-top: 1px solid #d8e0ea; padding-top: 1rem; }
+.decision-panel h4 { margin: 1rem 0 .4rem; }
+.decision-panel p { margin: .25rem 0 .85rem; }
+.decision-panel ol { list-style: none; padding: 0; margin-bottom: 0; }
+.decision-panel li { border-left: 3px solid #276cb9; padding-left: .8rem; }
+.decision-panel li small { display: block; color: #435577; }
+.decision-panel li p { white-space: pre-wrap; }
+.decision-panel .decision-alert, .decision-panel .decision-approved {
+  padding: .7rem .85rem; margin: 1rem 0 0; border-radius: .35rem;
+  font-weight: 600; background: #fff1dc; color: #753611;
+}
+.decision-panel .decision-approved { background: #e1f5e9; color: #155339; }
+.decision-panel textarea { resize: vertical; }
+.decision-panel [role=status]:empty { display: none; }
+.decision-panel [role=status] { color: #753611; }
