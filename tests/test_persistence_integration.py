@@ -41,7 +41,7 @@ from contract_analyzer_enterprise.jobs import (
     queue_app,
 )
 from contract_analyzer_enterprise.migrate import migrate
-from contract_analyzer_enterprise.reviews import focal
+from contract_analyzer_enterprise.reviews import continuity, focal
 from contract_analyzer_enterprise.reviews.gemini import (
     GeminiResponse,
     GeminiUsage,
@@ -808,6 +808,49 @@ def test_langgraph_checkpoint_resumes_in_new_connection(dsn):
             assert state == {'decision': 'accepted'}
 
     _run(pause_and_resume())
+
+
+def test_decision_checkpoint_rolls_back_with_worker_transaction(dsn):
+    run_id = uuid4()
+    job_id = 123
+    config = {'configurable': {'thread_id': f'decisions:{run_id}'}}
+
+    async def saved():
+        async with AsyncPostgresSaver.from_conn_string(
+            checkpoint_conninfo(dsn)
+        ) as saver:
+            return await saver.aget_tuple(config)
+
+    async def advance(*, resume=False, fail=False):
+        async with await psycopg.AsyncConnection.connect(dsn) as connection:
+            if resume:
+                await continuity._resume(connection, run_id, job_id)
+            else:
+                await continuity.wait_for_decisions(connection, run_id)
+            if fail:
+                # Falha após a escrita do checkpoint e antes do commit.
+                raise RuntimeError('interrupção')
+
+    async def exercise():
+        with pytest.raises(RuntimeError, match='interrupção'):
+            await advance(fail=True)
+        assert await saved() is None
+        with pytest.raises(RuntimeError, match='Checkpoint de espera'):
+            await advance(resume=True)
+        await advance()
+        waiting = await saved()
+        assert waiting.checkpoint['channel_values']['run_id'] == str(run_id)
+        with pytest.raises(RuntimeError, match='interrupção'):
+            await advance(resume=True, fail=True)
+        after = await saved()
+        assert after.checkpoint == waiting.checkpoint
+        assert after.pending_writes == waiting.pending_writes
+
+        await advance(resume=True)
+        final = await saved()
+        assert final.checkpoint['channel_values']['resume_job_id'] == job_id
+
+    _run(exercise())
 
 
 def test_session_override_preserves_existing_sessions_and_passwords(

@@ -15,6 +15,7 @@ from .settings import Settings
 INSPECTION_QUEUE = 'documents'
 INSPECTION_TASK = 'documents.inspect'
 FOCAL_TASK = 'reviews.focal'
+CONTINUITY_TASK = 'reviews.resume'
 
 _FINISH_JOB = 'SELECT procrastinate_finish_job_v1(%s, %s, %s)'
 _RETRY_JOB = 'SELECT procrastinate_retry_job_v2(%s, %s, %s, %s, %s)'
@@ -55,6 +56,17 @@ async def enqueue_focal(
 ) -> int:
     return await app.configure_task(
         FOCAL_TASK, queue=INSPECTION_QUEUE, connection=connection
+    ).defer_async(run_id=str(run_id))
+
+
+async def enqueue_continuity(
+    app: App, connection: AsyncConnection, run_id: UUID
+) -> int:
+    return await app.configure_task(
+        CONTINUITY_TASK,
+        queue=INSPECTION_QUEUE,
+        lock=f'decisions:{run_id}',
+        connection=connection,
     ).defer_async(run_id=str(run_id))
 
 
@@ -135,12 +147,17 @@ class InspectionJobManager(JobManager):
             cursor = await connection.execute(
                 """
                 SELECT id, attempts FROM procrastinate_jobs
-                WHERE queue_name = %s AND task_name IN (%s, %s)
+                WHERE queue_name = %s AND task_name IN (%s, %s, %s)
                   AND status = 'doing' AND worker_id IS NULL
                 ORDER BY id LIMIT 32
                 FOR UPDATE SKIP LOCKED
                 """,
-                (INSPECTION_QUEUE, INSPECTION_TASK, FOCAL_TASK),
+                (
+                    INSPECTION_QUEUE,
+                    INSPECTION_TASK,
+                    FOCAL_TASK,
+                    CONTINUITY_TASK,
+                ),
             )
             for job_id, attempts in await cursor.fetchall():
                 exhausted = (
@@ -160,7 +177,7 @@ class InspectionJobManager(JobManager):
                 recovered.append((job_id, exhausted))
         for job_id, exhausted in recovered:
             logger.warning(
-                'Inspeção abandonada (job %s). %s.',
+                'Job %s abandonado. %s.',
                 job_id,
-                'Limite de tentativas atingido' if exhausted else 'Reagendada',
+                'Limite de tentativas atingido' if exhausted else 'Reagendado',
             )
