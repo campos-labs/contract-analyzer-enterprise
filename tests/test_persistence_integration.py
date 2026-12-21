@@ -1645,6 +1645,9 @@ def _publish_party_rules(client, path, headers, publisher, rules):
     return policies
 
 
+INTEGRAL_PAYMENT = 'Exigir pagamento integral.'
+
+
 def _party_response(calls):
     async def generate(_self, *, prompt, **_options):
         data = json.loads(prompt.split('\n', 1)[1])
@@ -1656,20 +1659,26 @@ def _party_response(calls):
             unit for unit in others if unit['document'] != body['document']
         ]
         assert 'penalidade pecuniária' in body['text']
-        finding = 'máximo' in source
+        if source == INTEGRAL_PAYMENT:
+            reason = 'Falta explicitar o pagamento integral.'
+            before, after = 'Pagamento', 'Pagamento integral'
+        elif 'máximo' in source:
+            reason = 'O prazo excede 30 dias.'
+            before, after = '45 dias', '30 dias'
+        else:
+            reason = 'O prazo supera o mínimo.'
+            before = after = None
         return GeminiResponse(
             json.dumps({
-                'outcome': 'finding' if finding else 'compliant',
-                'reason': 'O prazo excede 30 dias.'
-                if finding
-                else 'O prazo supera o mínimo.',
+                'outcome': 'finding' if before else 'compliant',
+                'reason': reason,
                 'citations': [principal, *extra, body],
                 'sources': [{'source': policy, 'text': source}],
                 'replacement': {
-                    'target': {**principal, 'text': '45 dias'},
-                    'after': '30 dias',
+                    'target': {**principal, 'text': before},
+                    'after': after,
                 }
-                if finding
+                if before
                 else None,
             }),
             'controlled',

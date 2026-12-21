@@ -19,13 +19,12 @@ dsn = db.dsn
 database = db.database
 
 
-def _prepare(client, database, publisher, directory):
+def _prepare(client, database, publisher, directory, reviewer_source):
     owner = db._account(database)
     headers = db._login(client, owner)
     workspace = db._create(client, headers)
     path = f'{db.BASE}/{workspace}'
     inspection = db._reversed_upload(client, path, headers, directory)
-    # Duas regras distintas propõem alterar o mesmo intervalo.
     policies = []
     for authority in ('revisor', 'responsavel'):
         draft = client.post(
@@ -34,7 +33,9 @@ def _prepare(client, database, publisher, directory):
             json={
                 'title': 'Pagamento ' + authority,
                 'instruction': 'Conferir pagamento.',
-                'source_text': 'Prazo máximo de 30 dias.',
+                'source_text': reviewer_source
+                if authority == 'revisor'
+                else 'Prazo máximo de 30 dias.',
                 'valid_from': '2025-01-01',
                 'decision_authority': authority,
             },
@@ -49,7 +50,7 @@ def _prepare(client, database, publisher, directory):
 
 
 @pytest.fixture
-def review(dsn, database, monkeypatch, tmp_path):
+def review(dsn, database, monkeypatch, tmp_path, request):
     publisher = db._account(database)
     monkeypatch.setenv('APP_DATABASE_URL', dsn)
     monkeypatch.setenv('APP_STORAGE_ROOT', str(tmp_path))
@@ -61,7 +62,11 @@ def review(dsn, database, monkeypatch, tmp_path):
     )
     with db._api_client() as client:
         owner, workspace, inspection = _prepare(
-            client, database, publisher, tmp_path
+            client,
+            database,
+            publisher,
+            tmp_path,
+            getattr(request, 'param', 'Prazo máximo de 30 dias.'),
         )
         with db._worker(dsn, tmp_path) as worker:
             db._wait_job(database, workspace, 'succeeded', worker)
@@ -429,20 +434,23 @@ def test_blocked_finding_allows_independent_decision(review, database):
         _assert_status(client, path, 'requires_review')
 
 
-@pytest.mark.parametrize('overlap', [True, False])
-def test_withdrawn_approval_cannot_complete(review, database, *, overlap):
+def _approve_and_withdraw(client, path, approver, publisher):
+    token = db._login(client, approver)
+    for action in ('acknowledge', 'approve_change'):
+        first = _items(client, path)['responsavel']
+        assert _post(client, path, token, first, action).is_success
+    _withdraw(client, publisher, first)
+
+
+@pytest.mark.parametrize('action', ['acknowledge', 'dismiss'])
+def test_withdrawn_approval_cannot_complete(review, database, action):
     path, _, approver, publisher = review
     with db._api_client() as client:
-        token = db._login(client, approver)
-        for action in ('acknowledge', 'approve_change'):
-            first = _items(client, path)['responsavel']
-            assert _post(client, path, token, first, action).is_success
-        _withdraw(client, publisher, first)
+        _approve_and_withdraw(client, path, approver, publisher)
         token = db._login(client, approver)
         other = _items(client, path)['revisor']
-        action = 'acknowledge' if overlap else 'dismiss'
         assert _post(client, path, token, other, action).is_success
-        if overlap:
+        if action == 'acknowledge':
             conflict = _items(client, path)['revisor']
             assert not conflict['actions']
             assert 'sobreposição' in conflict['blocked']
@@ -452,6 +460,33 @@ def test_withdrawn_approval_cannot_complete(review, database, *, overlap):
             _items(client, path)['responsavel']['history'][-1]['action']
             == 'approve_change'
         )
+
+
+@pytest.mark.parametrize('review', [db.INTEGRAL_PAYMENT], indirect=True)
+def test_independent_change_after_withdrawal(review, database):
+    path, owner, approver, publisher = review
+    with db._api_client() as client:
+        _approve_and_withdraw(client, path, approver, publisher)
+
+        token = db._login(client, owner)
+        items = _items(client, path)
+        deadline = items['responsavel']['result']['proposal']['anchor']
+        payment = items['revisor']['result']['proposal']['anchor']
+        assert deadline['unit_id'] == payment['unit_id']
+        assert payment['end'] <= deadline['start']
+        for action in ('acknowledge', 'approve_change'):
+            item = _items(client, path)['revisor']
+            assert action in item['actions']
+            assert _post(client, path, token, item, action).is_success
+
+        db._login(client, approver)
+        items = _items(client, path)
+        assert items['responsavel']['blocked']
+        assert not items['revisor']['blocked']
+        for item in items.values():
+            assert item['history'][-1]['action'] == 'approve_change'
+        _no_resume(database, path)
+        _assert_status(client, path, 'requires_review')
 
 
 def test_terminal_and_missing_job_are_visible(review, database):
