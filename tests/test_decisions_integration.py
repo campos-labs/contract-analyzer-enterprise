@@ -84,11 +84,20 @@ def review(dsn, database, monkeypatch, tmp_path):
     approver = db._account(database)
     identity._assign_approver(Settings(), approver, UUID(workspace), True)
     assert len(calls) == EXPECTED_CALLS
-    return (
+    yield (
         f'{path}/reviews/{row["id"]}/decisions',
         owner,
         approver,
         publisher,
+    )
+    # Alguns cenários terminam após o upload ou o agendamento da retomada.
+    # Não deixar a fila entregar esses jobs com o storage de outro teste.
+    database.execute(
+        """
+        DELETE FROM cae_queue.procrastinate_jobs
+        WHERE lock IN (%s, %s) AND status IN ('todo', 'doing')
+        """,
+        (f'inspection:{workspace}', f'decisions:{row["id"]}'),
     )
 
 
