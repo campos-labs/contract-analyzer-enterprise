@@ -10,7 +10,7 @@ import pytest
 import test_persistence_integration as db
 
 from contract_analyzer_enterprise import identity, jobs
-from contract_analyzer_enterprise.reviews import focal
+from contract_analyzer_enterprise.reviews import continuity, focal
 from contract_analyzer_enterprise.settings import Settings
 
 EXPECTED_CALLS = 2
@@ -232,6 +232,10 @@ def test_out_of_order_authority_replay_overlap_and_recovery(
             ]
             == EXPECTED_CALLS
         )
+        _withdraw(client, publisher, restricted)
+        db._login(client, approver)
+        _assert_status(client, path, 'requires_review')
+        assert history == _items(client, path)['responsavel']['history']
         _replace_documents(client, path, owner)
         assert client.get(path).json()['stale']
         assert history == _items(client, path)['responsavel']['history']
@@ -367,3 +371,138 @@ def test_revoked_grant_source_and_tampered_result(review, database):
             ).status_code
             == HTTPStatus.CONFLICT
         )
+
+
+def _assert_status(client, path, expected):
+    detail = client.get(path).json()
+    inbox = client.get('/api/v1/decision-inbox').json()
+    entry = next(row for row in inbox if row['run_id'] == path.split('/')[-2])
+    assert (detail['status'], entry['status']) == (expected, expected)
+
+
+def _withdraw(client, publisher, item):
+    policy = item['result']['policy_id']
+    assert client.post(
+        f'/api/v1/policy-publication/{policy}/withdraw',
+        headers=db._login(client, publisher),
+    ).is_success
+
+
+def _no_resume(database, path):
+    assert database.execute(
+        'SELECT continuity_job_id FROM cae_domain.focal_runs WHERE id=%s',
+        (path.split('/')[-2],),
+    ).fetchone() == (None,)
+
+
+def test_blocked_finding_allows_independent_decision(review, database):
+    path, _, approver, publisher = review
+    with db._api_client() as client:
+        db._login(client, approver)
+        with ThreadPoolExecutor(1) as executor, database.transaction():
+            database.execute(
+                'SELECT id FROM cae_domain.workspaces WHERE id=%s FOR UPDATE',
+                (path.split('/')[4],),
+            )
+            database.execute(
+                'SELECT id FROM cae_domain.focal_runs WHERE id=%s FOR UPDATE',
+                (path.split('/')[-2],),
+            )
+            items = executor.submit(_items, client, path).result(timeout=5)
+        _withdraw(client, publisher, items['responsavel'])
+        token = db._login(client, approver)
+        _assert_status(client, path, 'requires_review')
+        assert _items(client, path)['revisor']['actions']
+        assert _post(
+            client, path, token, items['revisor'], 'dismiss'
+        ).is_success
+        _no_resume(database, path)
+        _assert_status(client, path, 'requires_review')
+
+
+@pytest.mark.parametrize('overlap', [True, False])
+def test_withdrawn_approval_cannot_complete(review, database, *, overlap):
+    path, _, approver, publisher = review
+    with db._api_client() as client:
+        token = db._login(client, approver)
+        for action in ('acknowledge', 'approve_change'):
+            first = _items(client, path)['responsavel']
+            assert _post(client, path, token, first, action).is_success
+        _withdraw(client, publisher, first)
+        token = db._login(client, approver)
+        other = _items(client, path)['revisor']
+        action = 'acknowledge' if overlap else 'dismiss'
+        assert _post(client, path, token, other, action).is_success
+        if overlap:
+            conflict = _items(client, path)['revisor']
+            assert not conflict['actions']
+            assert 'sobreposição' in conflict['blocked']
+        _no_resume(database, path)
+        _assert_status(client, path, 'requires_review')
+        assert (
+            _items(client, path)['responsavel']['history'][-1]['action']
+            == 'approve_change'
+        )
+
+
+def test_terminal_and_missing_job_are_visible(review, database):
+    path, _, approver, _ = review
+    with db._api_client() as client:
+        token = db._login(client, approver)
+        for item in _items(client, path).values():
+            assert _post(client, path, token, item, 'dismiss').is_success
+        _assert_status(client, path, 'resuming')
+        job = database.execute(
+            'SELECT continuity_job_id FROM cae_domain.focal_runs WHERE id=%s',
+            (path.split('/')[-2],),
+        ).fetchone()
+        database.execute(
+            "UPDATE procrastinate_jobs SET status='failed' WHERE id=%s", job
+        )
+        _assert_status(client, path, 'failed')
+        database.execute('DELETE FROM procrastinate_jobs WHERE id=%s', job)
+        _assert_status(client, path, 'failed')
+
+
+async def _replay_resume(dsn, run_id, database):
+    settings = Settings()
+    queue = jobs.queue_app(dsn, settings)
+    manager = jobs.InspectionJobManager(queue.connector, settings)
+    async with db.open_pool(dsn, settings) as pool, queue.open_async():
+        worker = await manager.register_worker()
+        job = await manager.fetch_job([jobs.INSPECTION_QUEUE], worker)
+        assert job.task_kwargs == {'run_id': str(run_id)}
+        attempt = focal.Attempt(job.id, worker, job.attempts)
+        stale = focal.Attempt(job.id, worker, job.attempts + 1)
+        query = (
+            'SELECT continuity_status, provider_attempts '
+            'FROM cae_domain.focal_runs WHERE id=%s'
+        )
+        await continuity.process(pool, run_id, stale)
+        assert database.execute(query, (run_id,)).fetchone() == (
+            'resuming',
+            EXPECTED_CALLS,
+        )
+        # Reentrega após o commit e antes da confirmação do job.
+        for _ in range(2):
+            await continuity.process(pool, run_id, attempt)
+            assert database.execute(query, (run_id,)).fetchone() == (
+                'completed',
+                EXPECTED_CALLS,
+            )
+        await manager.finish_job(job, db.Status.SUCCEEDED, False)
+        await manager.unregister_worker(worker)
+
+
+def test_withdrawal_between_enqueue_and_resume(review, database, dsn):
+    path, _, approver, publisher = review
+    with db._api_client() as client:
+        token = db._login(client, approver)
+        for item in _items(client, path).values():
+            assert _post(client, path, token, item, 'dismiss').is_success
+        _assert_status(client, path, 'resuming')
+        _withdraw(client, publisher, _items(client, path)['responsavel'])
+        db._login(client, approver)
+        _assert_status(client, path, 'requires_review')
+        db._run(_replay_resume(dsn, UUID(path.split('/')[-2]), database))
+        _assert_status(client, path, 'requires_review')

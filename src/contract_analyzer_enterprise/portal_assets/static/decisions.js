@@ -9,6 +9,7 @@ const decisionLabels = {
 };
 const journeyStates = {
   waiting: 'Aguardando decisões',
+  requires_review: 'Nova revisão necessária',
   resuming: 'Retomando revisão',
   completed: 'Decisões concluídas',
   failed: 'Falha na retomada. Consulte a equipe de operação.',
@@ -16,7 +17,7 @@ const journeyStates = {
 
 function inboxLabel(row) {
   const date = new Date(row.created_at).toLocaleString('pt-BR');
-  const current = row.pending == null ? journeyStates[row.status] : row.pending + ' pendência(s)';
+  const current = journeyStates[row.status] + (row.pending ? ' · Para você decidir · ' + row.pending : '');
   const status = row.stale ? 'Histórica' : current;
   return [row.workspace, 'Versão ' + row.version, row.party, date, status].filter(Boolean).join(' · ');
 }
@@ -69,6 +70,7 @@ function openDecisions(parent, reviewPath, ownerCards, inboxRow) {
         return;
       }
       if (!ownerCards) {
+        inboxRow.status = row.status;
         inboxRow.pending = count;
         inboxRow.stale = row.stale;
         $('inbox-picker').selectedOptions[0].textContent = inboxLabel(inboxRow);
@@ -97,6 +99,8 @@ function openDecisions(parent, reviewPath, ownerCards, inboxRow) {
         window.setTimeout(() => {
           if (parent.isConnected && current === generation) update(polls - 1);
         }, 1200);
+      } else if (row.status === 'resuming' && !row.stale) {
+        status.textContent += ' · Consulta automática pausada. Clique em Atualizar.';
       }
     } catch (error) {
       if (current === generation) status.textContent = error.message;

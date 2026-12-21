@@ -10,43 +10,98 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from .. import jobs, workspaces
 from ..identity import require_mutation_user, require_user
 from . import focal
-from .decisions import Decision, decision_item, next_target, review_digest
+from .decisions import (
+    Decision,
+    decision_item,
+    next_target,
+    overlaps,
+    review_digest,
+)
 
 router = APIRouter()
 Reader = Annotated[UUID, Depends(require_user)]
 Writer = Annotated[UUID, Depends(require_mutation_user)]
 _PATH = '/workspaces/{workspace_id}/reviews/{run_id}/decisions'
+_READ_SNAPSHOT = 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'
+
+
+def _effective_status(run, *, blocked):
+    # O checkpoint registra o fim da espera, não a vigência das decisões.
+    if run['status'] == 'resuming' and run['job_status'] not in {
+        'todo',
+        'doing',
+    }:
+        return 'failed'
+    if blocked:
+        return 'requires_review'
+    return run['status']
+
+
+async def _eligible(connection, workspace_id, today):
+    current, _ = focal._current_rules(
+        await focal.published_rules(connection, workspace_id), today
+    )
+    return {p['id']: p for p in current}
 
 
 @router.get('/decision-inbox')
 async def inbox(request: Request, user: Reader):
     async with request.app.state.pool.connection() as connection:
+        await connection.execute(_READ_SNAPSHOT)
         rows = await connection.execute(
             """
             SELECT w.id AS workspace_id, w.name AS workspace, r.id AS run_id,
                    i.version, r.snapshot->>'party' AS party, r.created_at,
-                   r.continuity_status AS status,
+                   r.continuity_status AS status, j.status AS job_status,
+                   ARRAY(
+                       SELECT item->>'policy_id'
+                       FROM jsonb_array_elements(r.result->'rule_results') item
+                       WHERE item->>'coverage' = 'finding'
+                   ) AS finding_ids, r.snapshot->'policies' AS policies,
                    i.version <> w.current_version AS stale
             FROM cae_domain.workspace_approvers a
             JOIN cae_domain.workspaces w ON w.id = a.workspace_id
             JOIN cae_domain.inspections i ON i.workspace_id = w.id
             JOIN cae_domain.focal_runs r ON r.inspection_id = i.id
+            LEFT JOIN cae_queue.procrastinate_jobs j
+              ON j.id = r.continuity_job_id
             WHERE a.user_id = %s AND r.continuity_status IS NOT NULL
             ORDER BY i.version <> w.current_version,
                      r.continuity_status <> 'waiting', r.created_at DESC
             """,
             (user,),
         )
-        return await rows.fetchall()
+        entries = await rows.fetchall()
+        today = datetime.now(UTC).date().isoformat()
+        by_workspace = {}
+        for row in entries:
+            workspace_id = row['workspace_id']
+            if workspace_id not in by_workspace:
+                by_workspace[workspace_id] = await _eligible(
+                    connection, workspace_id, today
+                )
+            eligible = by_workspace[workspace_id]
+            frozen = {p['id']: p for p in row.pop('policies')}
+            blocked = any(
+                _blocked(row, frozen[key], eligible.get(key), today)
+                for key in row.pop('finding_ids')
+            )
+            row['status'] = _effective_status(row, blocked=blocked)
+            del row['job_status']
+        return entries
 
 
-async def _authorized_run(connection, workspace_id, run_id, user):
-    # O mesmo lock serializa troca de documentos, publicação de regras e
-    # concessão/revogação de acesso. Releia permissões após a espera.
-    await connection.execute(
-        'SELECT id FROM cae_domain.workspaces WHERE id = %s FOR UPDATE',
-        (workspace_id,),
-    )
+async def _authorized_run(
+    connection, workspace_id, run_id, user, *, writing=False
+):
+    if writing:
+        # Serializa documentos, políticas e permissões antes de reler a alçada.
+        await connection.execute(
+            'SELECT id FROM cae_domain.workspaces WHERE id = %s FOR UPDATE',
+            (workspace_id,),
+        )
+    else:
+        await connection.execute(_READ_SNAPSHOT)
     cursor = await connection.execute(
         """
         SELECT r.id, r.inspection_id, r.snapshot, r.result, r.scope,
@@ -59,9 +114,7 @@ async def _authorized_run(connection, workspace_id, run_id, user):
                i.version <> w.current_version AS stale, u.username,
                CASE WHEN w.owner_id = u.id THEN 'reviewer'
                     ELSE 'approver' END AS role,
-               CASE WHEN r.continuity_status = 'resuming'
-                     AND j.status NOT IN ('todo','doing') THEN 'failed'
-                    ELSE r.continuity_status END AS status
+               r.continuity_status AS status, j.status AS job_status
         FROM cae_domain.focal_runs r
         JOIN cae_domain.inspections i ON i.id = r.inspection_id
         JOIN cae_domain.workspaces w ON w.id = i.workspace_id
@@ -72,8 +125,9 @@ async def _authorized_run(connection, workspace_id, run_id, user):
                 SELECT 1 FROM cae_domain.workspace_approvers a
                 WHERE a.workspace_id = w.id AND a.user_id = u.id
             ))
-        ) FOR UPDATE OF r
-        """,
+        )
+        """
+        + (' FOR UPDATE OF r' if writing else ''),
         (user, workspace_id, run_id),
     )
     run = await cursor.fetchone()
@@ -121,10 +175,7 @@ async def _items(connection, run, workspace_id):
         connection, run
     )
     today = datetime.now(UTC).date().isoformat()
-    current, _ = focal._current_rules(
-        await focal.published_rules(connection, workspace_id), today
-    )
-    eligible = {p['id']: p for p in current}
+    eligible = await _eligible(connection, workspace_id, today)
     frozen = {p['id']: p for p in run['snapshot']['policies']}
     cursor = await connection.execute(
         """
@@ -141,23 +192,40 @@ async def _items(connection, run, workspace_id):
         for row in run['result']['rule_results']
         if row['coverage'] == 'finding'
     ]
-    approved = [
-        row['proposal']
-        for row in findings
+    blocks = {}
+    approved = []
+    invalidated = []
+    for row in findings:
+        key = row['policy_id']
+        blocks[key] = _blocked(run, frozen[key], eligible.get(key), today)
         if any(
-            event['action'] == 'approve_change'
-            for event in histories[row['policy_id']]
-        )
-    ]
+            event['action'] == 'approve_change' for event in histories[key]
+        ):
+            if blocks[key]:
+                invalidated.append(row['proposal'])
+            else:
+                approved.append(row['proposal'])
     items = []
     for result in findings:
         key = result['policy_id']
         policy = frozen[key]
+        blocked = blocks[key]
+        if (
+            not blocked
+            and next_target(result, histories[key]) == 'proposal'
+            and any(
+                overlaps(result['proposal'], other) for other in invalidated
+            )
+        ):
+            blocked = (
+                'Há sobreposição com uma aprovação que perdeu a validade. '
+                'Solicite nova revisão.'
+            )
         item = decision_item(
             run,
             result,
             histories[key],
-            blocked=_blocked(run, policy, eligible.get(key), today),
+            blocked=blocked,
             approved=approved,
         )
         if (
@@ -189,7 +257,9 @@ async def decisions(
             'version': run['version'],
             'party': run['snapshot'].get('party'),
             'documents': run['snapshot']['documents'],
-            'status': run['status'],
+            'status': _effective_status(
+                run, blocked=any(i['blocked'] for i in items)
+            ),
             'stale': run['stale'],
             'items': items,
         }
@@ -247,7 +317,9 @@ async def decide(
     body, idempotency_key = command
     state = request.app.state
     async with state.pool.connection() as connection:
-        run = await _authorized_run(connection, workspace_id, run_id, user)
+        run = await _authorized_run(
+            connection, workspace_id, run_id, user, writing=True
+        )
         if prior := await _previous(
             connection, run_id, user, idempotency_key, body
         ):
@@ -276,7 +348,10 @@ async def decide(
         )
         receipt = await cursor.fetchone()
         item['history'].append({'action': body.action})
-        if not any(next_target(i['result'], i['history']) for i in items):
+        if not any(
+            i['blocked'] or next_target(i['result'], i['history'])
+            for i in items
+        ):
             job_id = await jobs.enqueue_continuity(
                 state.queue, connection, run_id
             )

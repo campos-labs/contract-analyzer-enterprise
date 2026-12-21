@@ -1096,7 +1096,7 @@ def _controlled_focal_provider(calls):
         data = json.loads(prompt.split('\n', 1)[1])
         primary, annex = data['units']
         assert primary['text'] == PAYMENT
-        assert annex['text'] == EXCEPTION.format('B')
+        assert annex['text'] == '§2. ' + EXCEPTION.format('B')
         source_id, text = next(iter(data['sources'].items()))
         payload = {
             'outcome': 'finding',
@@ -1154,6 +1154,11 @@ def test_focal_review_journey_with_separate_publisher(
     monkeypatch.setenv('APP_REVIEW_PUBLISHER_USERNAME', publisher)
     monkeypatch.setenv('APP_GEMINI_API_KEY', 'synthetic-local-key')
     make_scope(tmp_path)
+    # O fluxo atual resolve a remissão do principal ao Anexo I §2.
+    rewrite_body(
+        tmp_path / 'attachment.docx',
+        f'<w:p><w:r><w:t>§2. {EXCEPTION.format("B")}</w:t></w:r></w:p>',
+    )
     calls = []
     monkeypatch.setattr(
         focal.GeminiAdapter, 'generate', _controlled_focal_provider(calls)
@@ -1192,10 +1197,23 @@ def test_focal_review_journey_with_separate_publisher(
             'units': ['u000001', 'u000001'],
             'authorized_for_gemini': True,
         }
+        legacy = client.post(
+            f'{path}/reviews',
+            headers={**headers, 'Idempotency-Key': str(uuid4())},
+            json=body,
+        )
+        assert legacy.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+        body.update(mode='focal', annexes=[1])
         result = _review_after_inspection(client, path, body, headers, dsn)
         assert result['provider_attempts'] == len(calls) == 1
         assert result['result']['coverage'] == 'finding'
-        assert result['result']['proposal']['after'] == '30 dias'
+        decisions = client.get(
+            f'{path}/reviews/{result["id"]}/decisions'
+        ).json()
+        assert decisions['status'] == 'waiting'
+        assert (
+            decisions['items'][0]['result']['proposal']['after'] == '30 dias'
+        )
         assert client.get(f'{path}/reviews').json()[0]['id'] == result['id']
 
         assert client.post(
@@ -1208,7 +1226,11 @@ def test_focal_review_journey_with_separate_publisher(
         headers = _login(client, owner)
         blocked = _review_after_inspection(client, path, body, headers, dsn)
         assert blocked['provider_attempts'] == 0
-        assert blocked['result']['coverage'] == 'insufficient_evidence'
+        assert blocked['result']['coverage'] == 'partial'
+        assert (
+            blocked['result']['rule_results'][0]['coverage']
+            == 'insufficient_evidence'
+        )
         assert len(calls) == 1
 
 

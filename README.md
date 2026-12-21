@@ -284,16 +284,24 @@ Use CSRF e uma `Idempotency-Key` UUID por comando. Reenvie a mesma chave
 apenas com o mesmo conteúdo. Cada decisão identifica o autor, papel,
 instante e o alvo vinculado aos documentos, regra, evidências e resultado.
 Mudanças de documento ou perda de elegibilidade exigem nova revisão.
-Execuções anteriores à migração 007 permanecem para consulta. Para decidir,
-solicite uma nova execução FULL ou FOCAL.
+A caixa e os detalhes sinalizam `requires_review` mesmo quando a fonte
+é retirada após a aprovação. O histórico continua disponível. Uma proposta
+que se sobrepõe à aprovação invalidada exige nova revisão. É possível
+decidir achados independentes, mas o bloqueio impede agendar a retomada.
+
+Ao criar uma revisão, envie `mode` com `focal` ou `full`. A omissão retorna
+HTTP 422. Jobs antigos já aceitos sem modo preservam a execução original.
+Para decidir sobre um resultado legado, solicite uma nova revisão.
 
 A publicação com achados grava o resultado e a interrupção na thread
 `decisions:{run_id}` na mesma transação PostgreSQL. A espera libera o
 worker. Cada regra avança de forma independente. Só a última decisão
 necessária agenda `reviews.resume`, na transação da decisão. A retomada
 confere a posse do job e conclui o checkpoint e o estado da revisão
-juntos, sem chamar o modelo. Uma falha final de retomada exige intervenção
-operacional. Preserve o histórico e o checkpoint para diagnóstico.
+juntos, sem chamar o modelo. A conclusão do checkpoint não restaura a
+elegibilidade perdida após o agendamento. Se a retomada estiver pendente
+e o job estiver ausente ou em estado terminal, a caixa e os detalhes
+exibem `failed`. Preserve o histórico e o checkpoint para diagnóstico.
 
 ### Operação e recuperação
 

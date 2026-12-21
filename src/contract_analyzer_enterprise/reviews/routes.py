@@ -46,7 +46,7 @@ class ReviewInput(BaseModel):
     inspection_id: UUID
     policy_id: UUID | None = None
     units: list[UnitId | None] = Field(default_factory=list, max_length=9)
-    mode: Literal['focal', 'full'] | None = None
+    mode: Literal['focal', 'full']
     authorized_for_gemini: Literal[True]
 
 
