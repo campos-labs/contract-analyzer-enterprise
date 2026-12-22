@@ -1,8 +1,8 @@
 # Contract Analyzer Enterprise
 
 Projeto para revisão rastreável de contratos B2B com decisões humanas. A base
-atual oferece inspeção DOCX pela CLI e pela API autenticada, com revisões
-persistentes e processamento por um worker recuperável.
+atual oferece inspeção DOCX, revisão FULL e FOCAL e decisões por alçada
+no portal autenticado, com histórico e retomada persistentes.
 
 ## Pré-requisitos
 
@@ -169,7 +169,7 @@ primeiro envio). Cada envio aceito cria uma versão completa, com
 `principal` e zero ou mais campos `anexos`. A resposta `202`
 identifica a inspeção para acompanhar em
 `GET /api/v1/workspaces/{id}/inspections/{command_id}`.
-O acesso a workspaces e downloads é limitado à conta que os criou.
+A gestão do workspace e os downloads são exclusivos da conta criadora.
 Use `GET /api/v1/workspaces/{id}/documents/{revision_id}/original`
 para baixar um original autorizado.
 
@@ -247,6 +247,61 @@ Crie duas variantes de anexo com a exceção para A ou B sob a seção
 `§2`. Após a retirada
 da fonte, uma nova execução deve indicar evidência insuficiente e zero
 tentativas do modelo. As execuções anteriores continuam no histórico.
+
+### Decisões e retomada
+
+O dono do workspace é o revisor. Para atribuir alçada a outra conta local,
+o operador usa o UUID em **Documentos → Identificador para atribuir responsável**.
+Com as migrações aplicadas, substitua o UUID de exemplo e execute no Compose.
+
+```bash
+docker compose exec app python -m contract_analyzer_enterprise.identity create-user responsavel
+docker compose exec app python -m contract_analyzer_enterprise.identity grant-approver responsavel 00000000-0000-0000-0000-000000000001
+```
+
+Para retirar a alçada use `revoke-approver` com os mesmos argumentos. O
+responsável vê os achados, evidências e decisões de todas as revisões com
+espera humana desse workspace, inclusive as históricas. A atribuição não
+libera downloads, upload, publicação de regras ou novas análises. Publicar
+regras ou operar a infraestrutura não confere alçada de negócio.
+
+1. Crie uma regra com alçada de responsável e outra de revisor. Após a
+   publicação e a revisão, abra **Resultados de revisão**. A inspeção do
+   DOCX também permite consultar comentários e revisões detectados, sem IA.
+2. Reconheça ou rejeite cada achado com justificativa. Se houver proposta,
+   reconhecê-lo abre uma decisão separada sobre a redação. Rejeitar o
+   achado encerra esse item e conserva o resultado original.
+3. Em outra sessão, o responsável abre **Revisões sob sua responsabilidade**.
+   Pode decidir em ambas as alçadas e conceder exceção justificada em vez
+   de aprovar uma alteração. Propostas sobrepostas não podem ser aprovadas
+   juntas na mesma execução. A aprovação aguarda aplicação no Word (#22).
+   Nenhuma ação aprova o contrato.
+
+A caixa usa `GET /api/v1/decision-inbox`. Consulte
+`/api/v1/workspaces/{workspace_id}/reviews/{run_id}/decisions` e envie
+`POST` ao mesmo recurso com `policy_id`, `digest`, `action` e `justification`.
+Use CSRF e uma `Idempotency-Key` UUID por comando. Reenvie a mesma chave
+apenas com o mesmo conteúdo. Cada decisão identifica o autor, papel,
+instante e o alvo vinculado aos documentos, regra, evidências e resultado.
+Mudanças de documento ou perda de elegibilidade exigem nova revisão.
+A caixa e os detalhes sinalizam `requires_review` mesmo quando a fonte
+é retirada após a aprovação. O histórico continua disponível. Uma proposta
+que se sobrepõe à aprovação invalidada exige nova revisão. É possível
+decidir achados independentes, mas o bloqueio impede agendar a retomada.
+
+Ao criar uma revisão, envie `mode` com `focal` ou `full`. A omissão retorna
+HTTP 422. Jobs antigos já aceitos sem modo preservam a execução original.
+Para decidir sobre um resultado legado, solicite uma nova revisão.
+
+A publicação com achados grava o resultado e a interrupção na thread
+`decisions:{run_id}` na mesma transação PostgreSQL. A espera libera o
+worker. Cada regra avança de forma independente. Só a última decisão
+necessária agenda `reviews.resume`, na transação da decisão. A retomada
+confere a posse do job e conclui o checkpoint e o estado da revisão
+juntos, sem chamar o modelo. A conclusão do checkpoint não restaura a
+elegibilidade perdida após o agendamento. Se a retomada estiver pendente
+e o job estiver ausente ou em estado terminal, a caixa e os detalhes
+exibem `failed`. Preserve o histórico e o checkpoint para diagnóstico.
 
 ### Operação e recuperação
 

@@ -41,7 +41,7 @@ from contract_analyzer_enterprise.jobs import (
     queue_app,
 )
 from contract_analyzer_enterprise.migrate import migrate
-from contract_analyzer_enterprise.reviews import focal
+from contract_analyzer_enterprise.reviews import continuity, focal
 from contract_analyzer_enterprise.reviews.gemini import (
     GeminiResponse,
     GeminiUsage,
@@ -810,6 +810,49 @@ def test_langgraph_checkpoint_resumes_in_new_connection(dsn):
     _run(pause_and_resume())
 
 
+def test_decision_checkpoint_rolls_back_with_worker_transaction(dsn):
+    run_id = uuid4()
+    job_id = 123
+    config = {'configurable': {'thread_id': f'decisions:{run_id}'}}
+
+    async def saved():
+        async with AsyncPostgresSaver.from_conn_string(
+            checkpoint_conninfo(dsn)
+        ) as saver:
+            return await saver.aget_tuple(config)
+
+    async def advance(*, resume=False, fail=False):
+        async with await psycopg.AsyncConnection.connect(dsn) as connection:
+            if resume:
+                await continuity._resume(connection, run_id, job_id)
+            else:
+                await continuity.wait_for_decisions(connection, run_id)
+            if fail:
+                # Falha após a escrita do checkpoint e antes do commit.
+                raise RuntimeError('interrupção')
+
+    async def exercise():
+        with pytest.raises(RuntimeError, match='interrupção'):
+            await advance(fail=True)
+        assert await saved() is None
+        with pytest.raises(RuntimeError, match='Checkpoint de espera'):
+            await advance(resume=True)
+        await advance()
+        waiting = await saved()
+        assert waiting.checkpoint['channel_values']['run_id'] == str(run_id)
+        with pytest.raises(RuntimeError, match='interrupção'):
+            await advance(resume=True, fail=True)
+        after = await saved()
+        assert after.checkpoint == waiting.checkpoint
+        assert after.pending_writes == waiting.pending_writes
+
+        await advance(resume=True)
+        final = await saved()
+        assert final.checkpoint['channel_values']['resume_job_id'] == job_id
+
+    _run(exercise())
+
+
 def test_session_override_preserves_existing_sessions_and_passwords(
     client, database, monkeypatch
 ):
@@ -1053,7 +1096,7 @@ def _controlled_focal_provider(calls):
         data = json.loads(prompt.split('\n', 1)[1])
         primary, annex = data['units']
         assert primary['text'] == PAYMENT
-        assert annex['text'] == EXCEPTION.format('B')
+        assert annex['text'] == '§2. ' + EXCEPTION.format('B')
         source_id, text = next(iter(data['sources'].items()))
         payload = {
             'outcome': 'finding',
@@ -1111,6 +1154,11 @@ def test_focal_review_journey_with_separate_publisher(
     monkeypatch.setenv('APP_REVIEW_PUBLISHER_USERNAME', publisher)
     monkeypatch.setenv('APP_GEMINI_API_KEY', 'synthetic-local-key')
     make_scope(tmp_path)
+    # O fluxo atual resolve a remissão do principal ao Anexo I §2.
+    rewrite_body(
+        tmp_path / 'attachment.docx',
+        f'<w:p><w:r><w:t>§2. {EXCEPTION.format("B")}</w:t></w:r></w:p>',
+    )
     calls = []
     monkeypatch.setattr(
         focal.GeminiAdapter, 'generate', _controlled_focal_provider(calls)
@@ -1149,10 +1197,23 @@ def test_focal_review_journey_with_separate_publisher(
             'units': ['u000001', 'u000001'],
             'authorized_for_gemini': True,
         }
+        legacy = client.post(
+            f'{path}/reviews',
+            headers={**headers, 'Idempotency-Key': str(uuid4())},
+            json=body,
+        )
+        assert legacy.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+        body.update(mode='focal', annexes=[1])
         result = _review_after_inspection(client, path, body, headers, dsn)
         assert result['provider_attempts'] == len(calls) == 1
         assert result['result']['coverage'] == 'finding'
-        assert result['result']['proposal']['after'] == '30 dias'
+        decisions = client.get(
+            f'{path}/reviews/{result["id"]}/decisions'
+        ).json()
+        assert decisions['status'] == 'waiting'
+        assert (
+            decisions['items'][0]['result']['proposal']['after'] == '30 dias'
+        )
         assert client.get(f'{path}/reviews').json()[0]['id'] == result['id']
 
         assert client.post(
@@ -1165,7 +1226,11 @@ def test_focal_review_journey_with_separate_publisher(
         headers = _login(client, owner)
         blocked = _review_after_inspection(client, path, body, headers, dsn)
         assert blocked['provider_attempts'] == 0
-        assert blocked['result']['coverage'] == 'insufficient_evidence'
+        assert blocked['result']['coverage'] == 'partial'
+        assert (
+            blocked['result']['rule_results'][0]['coverage']
+            == 'insufficient_evidence'
+        )
         assert len(calls) == 1
 
 
@@ -1580,6 +1645,9 @@ def _publish_party_rules(client, path, headers, publisher, rules):
     return policies
 
 
+INTEGRAL_PAYMENT = 'Exigir pagamento integral.'
+
+
 def _party_response(calls):
     async def generate(_self, *, prompt, **_options):
         data = json.loads(prompt.split('\n', 1)[1])
@@ -1591,20 +1659,26 @@ def _party_response(calls):
             unit for unit in others if unit['document'] != body['document']
         ]
         assert 'penalidade pecuniária' in body['text']
-        finding = 'máximo' in source
+        if source == INTEGRAL_PAYMENT:
+            reason = 'Falta explicitar o pagamento integral.'
+            before, after = 'Pagamento', 'Pagamento integral'
+        elif 'máximo' in source:
+            reason = 'O prazo excede 30 dias.'
+            before, after = '45 dias', '30 dias'
+        else:
+            reason = 'O prazo supera o mínimo.'
+            before = after = None
         return GeminiResponse(
             json.dumps({
-                'outcome': 'finding' if finding else 'compliant',
-                'reason': 'O prazo excede 30 dias.'
-                if finding
-                else 'O prazo supera o mínimo.',
+                'outcome': 'finding' if before else 'compliant',
+                'reason': reason,
                 'citations': [principal, *extra, body],
                 'sources': [{'source': policy, 'text': source}],
                 'replacement': {
-                    'target': {**principal, 'text': '45 dias'},
-                    'after': '30 dias',
+                    'target': {**principal, 'text': before},
+                    'after': after,
                 }
-                if finding
+                if before
                 else None,
             }),
             'controlled',
