@@ -57,9 +57,13 @@ def overlaps(first: dict, second: dict) -> bool:
     )
 
 
+def target_digest(review_hash, policy_id, target):
+    key = f'{review_hash}:{policy_id}:{target}'
+    return sha256(key.encode()).hexdigest()
+
+
 def decision_item(run, result, history, *, blocked, approved):
     target = next_target(result, history)
-    key = f'{run["review_digest"]}:{result["policy_id"]}:{target}'
     warning = None
     actions = []
     approver = run['role'] == 'approver'
@@ -78,7 +82,9 @@ def decision_item(run, result, history, *, blocked, approved):
     return {
         'result': result,
         'target': target,
-        'digest': sha256(key.encode()).hexdigest(),
+        'digest': target_digest(
+            run['review_digest'], result['policy_id'], target
+        ),
         'actions': actions,
         'blocked': blocked,
         'warning': warning,
