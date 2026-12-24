@@ -288,7 +288,7 @@ def test_numbering_requires_unique_non_contradictory_labels():
             annex_numbers(labels, confirmation)
 
 
-@pytest.mark.parametrize('version', [1, 2, 3])
+@pytest.mark.parametrize('version', [1, 2, 3, 4])
 def test_old_checkpoint_cannot_run_a_different_plan(version):
     snapshot = {'workflow_version': version, 'model': {}}
     result = asyncio.run(

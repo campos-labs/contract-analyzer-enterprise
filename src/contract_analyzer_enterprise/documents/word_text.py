@@ -90,10 +90,12 @@ class _Projection:
     offset: int = 0
     complete: bool = True
 
-    def append(self, text: str, path: str) -> None:
+    def append(self, text: str, path: str, group: int | None) -> None:
         if text:
             end = self.offset + len(text)
-            self.segments.append(TextSegment(self.offset, end, path, text))
+            self.segments.append(
+                TextSegment(self.offset, end, path, text, group)
+            )
             self.offset = end
 
     def view(self, *, complete: bool) -> TextView:
@@ -141,6 +143,8 @@ class ParagraphText:
     local_comment_starts: dict[str, tuple[int, int]] = field(
         default_factory=dict
     )
+
+    edit_group: int = 0
 
     def read(
         self, paragraph: etree._Element, path: str
@@ -231,8 +235,22 @@ class ParagraphText:
             record.references += 1
 
     def _content(self, node: etree._Element, path: str) -> None:
+        # Somente texto consecutivo com propriedades idênticas pode
+        # compartilhar a formatação de uma substituição.
+        previous = None
         for child, child_path in children(node, path):
+            if child.tag != w('r'):
+                previous = None
             if child.tag == w('r'):
+                props = child.find(w('rPr'))
+                style = (
+                    etree.tostring(props, with_tail=False)
+                    if props is not None
+                    else b''
+                )
+                if previous != style:
+                    self.edit_group += 1
+                previous = style
                 self._run(child, child_path)
             elif child.tag == w('pPr') and node.tag == w('p'):
                 self._properties(child, child_path)
@@ -270,6 +288,8 @@ class ParagraphText:
     ) -> None:
         start = self._offsets()
         for child, child_path in children(node, path):
+            if child.tag not in {w('rPr'), w('t')}:
+                self.edit_group += 1
             if child.tag in RUN_TEXT:
                 self._leaf(child, child_path, revision)
             elif child.tag == RENDERED_PAGE_BREAK and not len(child):
@@ -316,7 +336,12 @@ class ParagraphText:
         )
         for projection, builder in self.projections.items():
             if revision is None or projection is revision:
-                builder.append(text, path)
+                group = (
+                    self.edit_group
+                    if node.tag == w('t') and revision is None
+                    else None
+                )
+                builder.append(text, path, group)
 
     def _revision(self, node: etree._Element, path: str) -> None:
         word_id = value(node, 'id')

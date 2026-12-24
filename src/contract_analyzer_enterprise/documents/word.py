@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 
 from lxml import etree
 
+from .editing import editing_blocker
 from .model import (
     DocumentEvent,
     DocumentMap,
@@ -53,6 +54,27 @@ MODERN_COMMENT_TYPES = frozenset({
     'commentsextensible',
     'people',
 })
+_MS_OFFICE = 'http://schemas.microsoft.com/office/'
+_COMMENT_METADATA = {
+    _MS_OFFICE + '2011/relationships/commentsExtended': (
+        '2012/wordml',
+        'commentsEx',
+        'commentEx',
+        ('paraId', 'paraIdParent', 'done'),
+    ),
+    _MS_OFFICE + '2016/09/relationships/commentsIds': (
+        '2016/wordml/cid',
+        'commentsIds',
+        'commentId',
+        ('paraId', 'durableId'),
+    ),
+    _MS_OFFICE + '2018/08/relationships/commentsExtensible': (
+        '2018/wordml/cex',
+        'commentsExtensible',
+        'commentExtensible',
+        ('durableId', 'dateUtc'),
+    ),
+}
 UNSUPPORTED_BLOCK_MARKERS = w_names(
     'customXmlInsRangeStart customXmlInsRangeEnd customXmlDelRangeStart '
     'customXmlDelRangeEnd customXmlMoveFromRangeStart '
@@ -469,8 +491,18 @@ class _Map:
         for relationship in self.package.relationships:
             kind = relationship.kind.rsplit('/', 1)[-1].lower()
             if kind in MODERN_COMMENT_TYPES:
+                root = self.package.trees.get(relationship.target)
+                known = (
+                    relationship.source == self.package.main_part
+                    and _metadata_only(relationship.kind, root)
+                )
                 self.limitations.add(
-                    Limitation('modern_comments_metadata', relationship.target)
+                    Limitation(
+                        'modern_comments_metadata'
+                        if known
+                        else 'unsupported_comment_metadata',
+                        relationship.target,
+                    )
                 )
         for relationship in self.package.external_relationships:
             self.limitations.add(
@@ -480,6 +512,56 @@ class _Map:
                     affects_coverage=False,
                 )
             )
+
+
+def _people_only(root):
+    # O Word acrescenta a lista de autores ao responder a um comentário.
+    ns = '{' + _MS_OFFICE + 'word/2012/wordml}'
+    ignorable = '{http://schemas.openxmlformats.org/markup-compatibility/2006}Ignorable'
+    return (
+        root.tag == ns + 'people'
+        and root.keys() in ([], [ignorable])
+        and not any(text.strip() for text in root.itertext())
+        and all(
+            person.tag == ns + 'person'
+            and person.keys() == [ns + 'author']
+            and len(person) <= 1
+            and all(
+                child.tag == ns + 'presenceInfo'
+                and not len(child)
+                and set(child.attrib) <= {ns + 'providerId', ns + 'userId'}
+                for child in person
+            )
+            for person in root
+        )
+    )
+
+
+def _metadata_only(kind: str, root: etree._Element | None) -> bool:
+    """Aceitar apenas as listas sem conteúdo textual observadas no Word."""
+    if root is None:
+        return False
+    if kind == _MS_OFFICE + '2011/relationships/people':
+        return _people_only(root)
+    if kind not in _COMMENT_METADATA:
+        return False
+    version, container, entry, fields = _COMMENT_METADATA[kind]
+    ns = '{' + _MS_OFFICE + 'word/' + version + '}'
+    ignorable = '{http://schemas.openxmlformats.org/markup-compatibility/2006}Ignorable'
+    allowed = {ns + field for field in fields}
+    return (
+        root.tag == ns + container
+        and root.keys() in ([], [ignorable])
+        and not (root.text or '').strip()
+        and all(
+            node.tag == ns + entry
+            and not len(node)
+            and allowed.issuperset(node.attrib)
+            and not (node.text or '').strip()
+            and not (node.tail or '').strip()
+            for node in root
+        )
+    )
 
 
 def _range_is_complete(
@@ -520,6 +602,7 @@ def map_document(
     return DocumentMap(
         revision=revision,
         main_part=package.main_part,
+        editing_blocker=editing_blocker(package),
         parts=package.names,
         units=tuple(state.units),
         events=tuple(state.events),

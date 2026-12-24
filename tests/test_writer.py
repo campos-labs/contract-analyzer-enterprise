@@ -41,7 +41,7 @@ def raw(tmp_path):
 
 def _proposal(raw, before, after):
     document, _ = _read(raw)
-    unit = document.units[0]
+    unit = next(u for u in document.units if u.proposed_view)
     start = unit.proposed_view.text.index(before)
     anchor = make_anchor(
         document, unit.id, Projection.PROPOSED, start, start + len(before)
@@ -122,3 +122,26 @@ def test_protected_document(raw):
     protected = package_bytes(parts)
     with pytest.raises(WriterError, match='Proteção'):
         build_redline(protected, [_proposal(protected, '20', '22')])
+
+
+def test_styled_table_cell_and_multiple_changes_over_shared_runs(tmp_path):
+    path = tmp_path / 'tabela.docx'
+    rewrite_body(
+        path,
+        '<w:tbl><w:tr><w:tc><w:p>'
+        '<w:r><w:rPr><w:b/></w:rPr><w:t>R$\u00a04</w:t></w:r>'
+        '<w:r><w:rPr><w:b/></w:rPr><w:t>5,00 e 1</w:t></w:r>'
+        '<w:r><w:rPr><w:b/></w:rPr><w:t>0%.</w:t></w:r>'
+        '</w:p></w:tc></w:tr></w:tbl>',
+    )
+    raw = path.read_bytes()
+    price = _proposal(raw, '45,00', '30,00')
+    tax = _proposal(raw, '10%', '20%')
+    result = build_redline(raw, [tax, price])
+    doc, pkg = _read(result)
+    assert doc.units[-1].baseline_view.text == 'R$\u00a045,00 e 10%.'
+    assert doc.units[-1].proposed_view.text == 'R$\u00a030,00 e 20%.'
+    assert all(
+        run.find('w:rPr/w:b', NS) is not None
+        for run in pkg.trees[MAIN].findall('.//w:r', NS)
+    )

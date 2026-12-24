@@ -233,6 +233,57 @@ def _covers(citation: Evidence, target: Evidence) -> bool:
     )
 
 
+def _inside_number(text, index):
+    return (
+        0 < index < len(text) - 1
+        and text[index - 1].isdecimal()
+        and text[index + 1].isdecimal()
+    )
+
+
+def _minimal_change(document, anchor, after):
+    """Manter palavras e números inteiros, sem remover redação comum."""
+    # Separar somente em espaços ou pontuação final comum. Um prefixo
+    # monetário ou decimal nunca justifica cortar o meio de um valor.
+    before = anchor.text
+    prefix = 0
+    for prefix_index, (a, b) in enumerate(zip(before, after, strict=False)):
+        if a != b:
+            break
+        if a.isspace() and not any(
+            _inside_number(text, prefix_index) for text in (before, after)
+        ):
+            prefix = prefix_index + 1
+    suffix = 0
+    for i, (a, b) in enumerate(
+        zip(reversed(before), reversed(after), strict=False), 1
+    ):
+        if a != b or prefix + i >= min(len(before), len(after)):
+            break
+        if (i == 1 and a in '.,:;!?') or (
+            a.isspace()
+            and not any(
+                _inside_number(text, len(text) - i) for text in (before, after)
+            )
+        ):
+            suffix = i
+    end = len(after) - suffix
+    if (
+        not (prefix or suffix)
+        or not after[prefix:end].strip()
+        or not before[prefix : len(before) - suffix].strip()
+    ):
+        return anchor, after
+    minimal = make_anchor(
+        document,
+        anchor.unit_id,
+        anchor.projection,
+        anchor.start + prefix,
+        anchor.end - suffix,
+    )
+    return minimal, after[prefix:end]
+
+
 def _propose(
     replacement: _Replace, evidence: tuple[Evidence, ...], documents, texts
 ) -> ChangeProposal:
@@ -240,12 +291,15 @@ def _propose(
     anchor, after = target.anchor, replacement.after
     if (
         documents[target.document_reference].role != DocumentRole.PRIMARY
-        or not editable(documents[target.document_reference].document, anchor)
         or not any(_covers(citation, target) for citation in evidence)
         or after == anchor.text
         or not valid_replacement(after)
     ):
         raise AnchorError('Substituição fora do recorte verificável.')
+    document = documents[target.document_reference].document
+    anchor, after = _minimal_change(document, anchor, after)
+    if not editable(document, anchor):
+        raise AnchorError('Substituição fora do recorte do Word.')
     content = {
         'operation': 'replace',
         'document_reference': target.document_reference,

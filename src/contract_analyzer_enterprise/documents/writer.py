@@ -13,14 +13,18 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 from lxml import etree
 
 from .anchors import Anchor, make_anchor
+from .editing import enable_tracking
 from .model import DocumentMap, Projection
+from .negotiation import add_comments, read_xml, valid_comment
 from .opc import PackageLimits, W
 from .service import validate_document
 from .word import map_document
 
 _W = '{' + W + '}'
 _DIRECT_TEXT = re.compile(
-    r'/w:document\[1\]/w:body\[1\]/w:p\[\d+\]/w:r\[\d+\]/w:t\[\d+\]'
+    r'/w:document\[1\]/w:body\[1\]'
+    r'(?:/w:tbl\[\d+\]/w:tr\[\d+\]/w:tc\[\d+\])?'
+    r'/w:p\[\d+\]/w:r\[\d+\]/w:t\[\d+\]'
 )
 
 
@@ -29,11 +33,22 @@ class WriterError(ValueError):
 
 
 def editable(document: DocumentMap, anchor: Anchor) -> bool:
+    unit = next((u for u in document.units if u.id == anchor.unit_id), None)
+    if document.editing_blocker or not unit or not unit.proposed_view:
+        return False
+    groups = {
+        s.edit_group
+        for s in unit.proposed_view.segments
+        if s.start < anchor.end and anchor.start < s.end
+    }
     return (
         anchor.part == document.main_part
         and anchor.projection is Projection.PROPOSED
-        and len(anchor.source_slices) == 1
-        and bool(_DIRECT_TEXT.fullmatch(anchor.source_slices[0].locator))
+        and len(groups) == 1
+        and None not in groups
+        and all(
+            _DIRECT_TEXT.fullmatch(s.locator) for s in anchor.source_slices
+        )
         and not any(
             region.unit_id == anchor.unit_id
             and region.projection == anchor.projection
@@ -54,6 +69,8 @@ def valid_replacement(text: str) -> bool:
 
 
 def _approved(document, proposal):
+    if document.editing_blocker:
+        raise WriterError(document.editing_blocker)
     a = proposal['anchor']
     anchor = make_anchor(
         document, a['unit_id'], Projection.PROPOSED, a['start'], a['end']
@@ -88,35 +105,67 @@ def _texts(document, projection):
     }
 
 
-def _plan(document, proposals):
+def blocked_changes(
+    document: DocumentMap, proposals: list[dict]
+) -> dict[str, str]:
+    blocked = {}
+    for proposal in proposals:
+        try:
+            _approved(document, proposal)
+        except (ValueError, KeyError, TypeError) as error:
+            blocked[proposal['sha256']] = (
+                str(error)
+                if isinstance(error, WriterError)
+                else 'Âncora incompatível.'
+            )
+    return blocked
+
+
+def _plan(document, proposals, comments):
     if not proposals or len({p['document_reference'] for p in proposals}) != 1:
         raise WriterError('Selecione alterações de um único documento.')
-    edits = [_approved(document, p) for p in proposals]
+    if comments.keys() - {p['sha256'] for p in proposals}:
+        raise WriterError('Comentário sem alteração aprovada.')
+    if not all(valid_comment(text) for text in comments.values()):
+        raise WriterError('Comentário de negociação inválido.')
+    edits = [
+        (*_approved(document, p), comments.get(p['sha256'])) for p in proposals
+    ]
     expected = _texts(document, Projection.PROPOSED)
     groups = defaultdict(list)
     limits = {}
     # Da direita para a esquerda: offsets sempre relativos ao original.
-    for anchor, after in sorted(edits, key=lambda e: -e[0].start):
+    for anchor, after, comment in sorted(edits, key=lambda e: -e[0].start):
         key = anchor.unit_id
         text = expected[key]
         if anchor.end > limits.get(key, len(text)):
             raise WriterError('Substituições sobrepostas.')
         limits[key] = anchor.start
         expected[key] = text[: anchor.start] + after + text[anchor.end :]
-        (segment,) = anchor.source_slices
-        groups[segment.locator].append((segment, anchor.text, after))
+        for i, segment in enumerate(anchor.source_slices):
+            groups[segment.locator].append((
+                segment,
+                (anchor.text, after, comment) if i == 0 else None,
+            ))
     return expected, groups
 
 
-def _fragment(run, text, kind=None, identifier=None):
-    copy = deepcopy(run)
-    leaf = copy.find(_W + 't')
+def _fragment(run, child):
+    copy = etree.Element(run.tag, run.attrib)
+    props = run.find(_W + 'rPr')
+    if props is not None:
+        copy.append(deepcopy(props))
+    copy.append(child)
+    return copy
+
+
+def _text(run, text, kind=None, identifier=None):
+    leaf = etree.Element(_W + ('delText' if kind == 'del' else 't'))
     leaf.text = text
     leaf.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
+    copy = _fragment(run, leaf)
     if not kind:
         return copy
-    if kind == 'del':
-        leaf.tag = _W + 'delText'
     change = etree.Element(_W + kind)
     change.set(_W + 'author', 'Contract Analyzer Enterprise')
     change.set(_W + 'id', str(identifier))
@@ -124,89 +173,42 @@ def _fragment(run, text, kind=None, identifier=None):
     return change
 
 
-def _replace(leaf, edits, ids):
-    run = leaf.getparent()
-    if [child for child in run if child.tag != _W + 'rPr'] != [leaf]:
-        raise WriterError('Trecho com estrutura de formatação complexa.')
-    text = leaf.text
+def _replace(run, targets, ids, pairs):
+    # O primeiro fragmento emite o par completo. Os demais retiram
+    # somente a parte abrangida, sem consumir nós adjacentes.
     pieces = []
-    cursor = 0
-    for segment, before, after in reversed(edits):
-        if text[segment.start : segment.end] != before:
-            raise WriterError('O texto no XML diverge da aprovação.')
-        if cursor < segment.start:
-            pieces.append(_fragment(run, text[cursor : segment.start]))
-        pieces.append(_fragment(run, before, 'del', next(ids)))
-        pieces.append(_fragment(run, after, 'ins', next(ids)))
-        cursor = segment.end
-    if cursor < len(text):
-        pieces.append(_fragment(run, text[cursor:]))
+    for leaf in run:
+        if leaf.tag == _W + 'rPr':
+            continue
+        if leaf not in targets:
+            pieces.append(_fragment(run, deepcopy(leaf)))
+            continue
+        cursor = 0
+        text = leaf.text
+        for segment, change in reversed(targets[leaf]):
+            if cursor < segment.start:
+                pieces.append(_text(run, text[cursor : segment.start]))
+            if change:
+                before, after, comment = change
+                deletion = _text(run, before, 'del', next(ids))
+                insertion = _text(run, after, 'ins', next(ids))
+                pieces.extend([deletion, insertion])
+                if comment is not None:
+                    pairs.append((deletion, insertion, comment))
+            cursor = segment.end
+        if cursor < len(text):
+            pieces.append(_text(run, text[cursor:]))
     parent = run.getparent()
     index = parent.index(run)
     parent[index : index + 1] = pieces
 
 
-def _tracking(settings):
-    if (
-        settings.tag != _W + 'settings'
-        or settings.find('.//' + _W + 'writeProtection') is not None
-        or any(
-            node.get(_W + 'enforcement') not in {'0', 'false', 'off'}
-            for node in settings.iter(_W + 'documentProtection')
-        )
-    ):
-        raise WriterError('Proteção de edição ou configuração incompatível.')
-    flags = list(settings.iter(_W + 'trackRevisions'))
-    if not flags:
-        # Ordem de CT_Settings nos documentos homologados.
-        followers = {
-            _W + name
-            for name in (
-                'doNotTrackMoves',
-                'doNotTrackFormatting',
-                'documentProtection',
-                'autoFormatOverride',
-                'styleLockTheme',
-                'styleLockQFSet',
-                'defaultTabStop',
-            )
-        }
-        marker = next((el for el in settings if el.tag in followers), None)
-        if marker is None:
-            raise WriterError('Configuração de rastreamento sem suporte.')
-        settings.insert(
-            settings.index(marker), etree.Element(_W + 'trackRevisions')
-        )
-    elif len(flags) == 1 and flags[0].getparent() is settings:
-        flags[0].set(_W + 'val', 'true')
-    else:
-        raise WriterError('Configuração de rastreamento ambígua.')
-
-
-def _xml(source, name):
-    # O leitor remove comentários XML e instruções de processamento.
-    # Reabrir as partes já validadas para preservá-los na cópia.
-    return etree.fromstring(
-        source.read(name),
-        etree.XMLParser(
-            resolve_entities=False,
-            load_dtd=False,
-            no_network=True,
-            collect_ids=False,
-        ),
-    )
-
-
 def _render(source, package, groups):
     main = package.main_part
     settings = package.related_part(main, 'settings')
-    if not settings or any(
-        'digital-signature' in t for t in package.content_types.values()
-    ):
-        raise WriterError('Configurações ausentes ou documento assinado.')
-    config = _xml(source, settings)
-    _tracking(config)
-    root = _xml(source, main)
+    config = read_xml(source, settings)
+    enable_tracking(config)
+    root = read_xml(source, main)
     ids = count(
         1
         + max(
@@ -219,17 +221,19 @@ def _render(source, package, groups):
         )
     )
     # Resolver tudo antes de inserir novos runs e deslocar os localizadores.
-    targets = []
-    for path, edits in sorted(groups.items()):
+    targets = {}
+    for path, edits in groups.items():
         (leaf,) = root.getroottree().xpath(path, namespaces={'w': W})
-        targets.append((leaf, edits))
-    for leaf, edits in targets:
-        _replace(leaf, edits, ids)
+        targets.setdefault(leaf.getparent(), {})[leaf] = edits
+    pairs = []
+    for run in [r for r in root.iter(_W + 'r') if r in targets]:
+        _replace(run, targets[run], ids, pairs)
     changes = {main: root, settings: config}
+    if pairs:
+        add_comments(source, package, changes, pairs)
     output = BytesIO()
     with ZipFile(output, 'w') as target:
-        for info in source.infolist():
-            name = info.filename
+        for name in dict.fromkeys([*source.namelist(), *changes]):
             data = (
                 etree.tostring(
                     changes[name].getroottree(),
@@ -237,16 +241,16 @@ def _render(source, package, groups):
                     xml_declaration=True,
                 )
                 if name in changes
-                else source.read(info)
+                else source.read(name)
             )
             target.writestr(ZipInfo(name), data, compress_type=ZIP_DEFLATED)
     return output.getvalue()
 
 
-def _build(raw, proposals):
+def _build(raw, proposals, comments):
     revision, package = validate_document(raw, PackageLimits())
     document = map_document(package, revision)
-    expected, groups = _plan(document, proposals)
+    expected, groups = _plan(document, proposals, comments)
     with ZipFile(BytesIO(raw)) as source:
         result = _render(source, package, groups)
     revision, package = validate_document(result, PackageLimits())
@@ -258,10 +262,15 @@ def _build(raw, proposals):
     return result
 
 
-def build_redline(raw: bytes, proposals: list[dict]) -> bytes:
+def build_redline(
+    raw: bytes,
+    proposals: list[dict],
+    *,
+    comments: dict[str, str] | None = None,
+) -> bytes:
     """Gerar cópia com revisões nativas. A autorização cabe ao domínio."""
     try:
-        return _build(raw, proposals)
+        return _build(raw, proposals, comments or {})
     except WriterError:
         raise
     except (ValueError, KeyError, TypeError, etree.LxmlError) as error:

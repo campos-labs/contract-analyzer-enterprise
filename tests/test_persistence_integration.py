@@ -1211,9 +1211,7 @@ def test_focal_review_journey_with_separate_publisher(
             f'{path}/reviews/{result["id"]}/decisions'
         ).json()
         assert decisions['status'] == 'waiting'
-        assert (
-            decisions['items'][0]['result']['proposal']['after'] == '30 dias'
-        )
+        assert decisions['items'][0]['result']['proposal']['after'] == '30'
         assert client.get(f'{path}/reviews').json()[0]['id'] == result['id']
 
         assert client.post(
