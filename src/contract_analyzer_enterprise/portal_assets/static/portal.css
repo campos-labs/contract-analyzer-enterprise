@@ -59,3 +59,11 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .decision-panel textarea { resize: vertical; }
 .decision-panel [role=status]:empty { display: none; }
 .decision-panel [role=status] { color: #753611; }
+.redline { overflow-wrap: anywhere; border-left: 4px solid #276cb9; }
+.redline p:has(del) { white-space: pre-wrap; }
+.redline del, .redline ins { display: inline; padding: .12rem .25rem; }
+.redline h3 { margin: 0; }
+.redline h4 { margin: 1rem 0 .4rem; }
+.redline [role=status]:empty { display: none; }
+.redline > div { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; }
+.redline a { color: #174581; font-weight: 600; }

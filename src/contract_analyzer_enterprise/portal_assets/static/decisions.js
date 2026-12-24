@@ -52,11 +52,14 @@ function openDecisions(parent, reviewPath, ownerCards, inboxRow) {
   summary.className = 'decision-summary';
   refresh.className = 'secondary';
   const panels = new Map();
+  const exportPanel = ownerCards ? append(parent, 'div', '') : null;
+  let exportKey;
   let generation = 0;
 
   async function update(polls = 6) {
     const current = ++generation;
     refresh.disabled = true;
+    exportPanel?.replaceChildren();
     try {
       const row = await api(path);
       if (!parent.isConnected || current !== generation) return;
@@ -68,6 +71,10 @@ function openDecisions(parent, reviewPath, ownerCards, inboxRow) {
         if (ownerCards) summary.hidden = true;
         else parent.replaceChildren('Nenhuma decisão disponível nesta revisão.');
         return;
+      }
+      if (exportPanel && row.status === 'completed' && !row.stale && row.review_digest) {
+        exportKey ??= crypto.randomUUID();
+        previewRedline(exportPanel, reviewPath, row, exportKey);
       }
       if (!ownerCards) {
         inboxRow.status = row.status;
@@ -135,10 +142,68 @@ function renderDecision(panel, stale, item, path, update) {
   if (item.actions.length) {
     decisionForm(panel, item, path, update);
   } else if (item.history.at(-1)?.action === 'approve_change') {
-    append(panel, 'p', 'Alteração aprovada · aguardando aplicação no Word').className = 'decision-approved';
+    append(panel, 'p', 'Alteração aprovada para a cópia de negociação.').className = 'decision-approved';
   } else if (item.target && !item.warning) {
     append(panel, 'p', 'Encaminhado ao responsável pela alçada da regra.');
   }
+}
+
+function previewRedline(parent, reviewPath, row, key) {
+  const approved = row.items.filter(item => item.history.at(-1)?.action === 'approve_change');
+  if (!approved.length || row.items.some(item => item.blocked)) return;
+  const panel = append(parent, 'section', '');
+  panel.className = 'redline';
+  append(panel, 'h3', 'Preparar cópia para negociação');
+  append(panel, 'p', 'Versão ' + row.version + ' · Alterações aprovadas no principal: ' + approved.length);
+  for (const {result} of approved) {
+    const {anchor, after} = result.proposal;
+    append(panel, 'h4', result.title);
+    const citation = result.evidence.find(({document_reference, anchor: quote}) =>
+      document_reference === result.proposal.document_reference &&
+      quote.part === anchor.part && quote.unit_id === anchor.unit_id &&
+      quote.projection === anchor.projection &&
+      quote.start <= anchor.start && quote.end >= anchor.end
+    )?.anchor ?? anchor;
+    // Os offsets do mapa são pontos de código, não índices UTF-16.
+    const text = Array.from(citation.text);
+    const line = append(panel, 'p', text.slice(0, anchor.start - citation.start).join(''));
+    append(line, 'del', anchor.text);
+    line.append(' ');
+    append(line, 'ins', after);
+    line.append(text.slice(anchor.end - citation.start).join(''));
+  }
+  append(panel, 'p', 'O Word mostrará as substituições com controle de alterações. Antes de compartilhar, confira comentários, revisões anteriores e metadados. O manifesto é de uso interno.');
+  const button = append(panel, 'button', 'Gerar Word com alterações');
+  const status = append(panel, 'p', '');
+  status.setAttribute('role', 'status');
+  const path = reviewPath + '/redline';
+  button.onclick = async () => {
+    button.disabled = true;
+    status.textContent = 'Verificando aprovações e preparando o documento…';
+    try {
+      const data = {review_digest: row.review_digest};
+      const {sha256, manifest} = await api(path, {method: 'POST', key, data});
+      if (!panel.isConnected) return;
+      button.remove();
+      status.textContent = 'Cópia gerada. O documento original permanece intacto.';
+      const downloads = append(panel, 'div', '');
+      const doc = append(downloads, 'a', 'Baixar Word (.docx)');
+      doc.href = '/api/v1' + path + '/' + sha256;
+      const details = append(downloads, 'button', 'Baixar manifesto (.json)');
+      details.className = 'secondary';
+      details.onclick = () => {
+        const blob = new Blob([JSON.stringify(manifest, null, 2)], {type: 'application/json'});
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = 'manifesto-' + sha256 + '.json';
+        link.click();
+        window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      };
+    } catch (error) {
+      button.disabled = false;
+      status.textContent = error.message + ' Atualize a revisão antes de tentar novamente.';
+    }
+  };
 }
 
 function decisionForm(panel, item, path, update) {
