@@ -68,10 +68,8 @@ def _assert_redline(content):
             b'Conferido na fonte.' in package.read(name)
             for name in package.namelist()
         )
-    assert root.xpath('//w:del/w:r/w:delText/text()', namespaces=NS) == [
-        '45 dias'
-    ]
-    assert root.xpath('//w:ins/w:r/w:t/text()', namespaces=NS) == ['30 dias']
+    assert root.xpath('//w:del/w:r/w:delText/text()', namespaces=NS) == ['45']
+    assert root.xpath('//w:ins/w:r/w:t/text()', namespaces=NS) == ['30']
     assert ''.join(root.xpath('//w:t/text()', namespaces=NS)) == (
         'Pagamento em 30 dias conforme §18 do Anexo I.'
     )
@@ -231,3 +229,42 @@ def test_recover_after_storage_before_commit(approved, monkeypatch, tmp_path):
         == HTTPStatus.CONFLICT
     )
     assert file.read_bytes() == b'corrompido'
+
+
+def test_public_comment_bound_to_immutable_copy(approved, review):
+    client, url, token, digest = approved
+    path, _, approver, _ = review
+    preview = client.get(url).json()
+    assert preview['manifest'] is None
+    assert preview['blocked'] == {}
+    assert preview['comments'] == preview['revisions'] == 0
+    item = decisions._items(client, path)['responsavel']
+    key = item['result']['proposal']['sha256']
+    headers = {**token, 'Idempotency-Key': str(uuid4())}
+
+    def send(comments):
+        return client.post(
+            url,
+            headers=headers,
+            json=dict(review_digest=digest, comments=comments),
+        )
+
+    assert (
+        send({'wrong': 'Externo'}).status_code
+        == HTTPStatus.UNPROCESSABLE_ENTITY
+    )
+    assert send({key: ' '}).status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    comments = {key: 'Favor confirmar o prazo.'}
+    receipt = send(comments).json()
+    assert send(comments).json() == receipt
+    assert send({key: 'Outra mensagem'}).status_code == HTTPStatus.CONFLICT
+    assert send({}).status_code == HTTPStatus.CONFLICT
+    manifest = client.get(url).json()['manifest']
+    assert manifest == receipt['manifest']
+    assert manifest['comments'] == comments
+    content = client.get(url + '/' + receipt['sha256']).content
+    _assert_redline(content)
+    with ZipFile(BytesIO(content)) as package:
+        assert comments[key].encode() in package.read('word/comments.xml')
+    db._login(client, approver)
+    assert client.get(url).status_code in _DENIED

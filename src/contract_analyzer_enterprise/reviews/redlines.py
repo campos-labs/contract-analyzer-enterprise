@@ -14,11 +14,15 @@ from fastapi import (
     Response,
 )
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from ..documents.model import DocumentRevision
+from ..documents.model import DocumentRevision, EventKind
+from ..documents.negotiation import valid_comment
+from ..documents.opc import PackageLimits
+from ..documents.service import validate_document
 from ..documents.storage import LocalDocumentStorage, StorageError
-from ..documents.writer import WriterError, build_redline
+from ..documents.word import map_document
+from ..documents.writer import WriterError, blocked_changes, build_redline
 from .decision_routes import Reader, Writer, _authorized_run, _items
 from .decisions import target_digest
 
@@ -29,6 +33,15 @@ _PATH = '/workspaces/{workspace_id}/reviews/{run_id}/redline'
 class Export(BaseModel):
     model_config = ConfigDict(extra='forbid')
     review_digest: str = Field(pattern=r'^[a-f0-9]{64}$')
+
+    comments: dict[str, str] = Field(default_factory=dict, max_length=100)
+
+    @field_validator('comments')
+    @classmethod
+    def validate_comments(cls, comments):
+        if not all(valid_comment(text) for text in comments.values()):
+            raise ValueError('Confira o texto dos comentários de negociação.')
+        return comments
 
 
 async def _approvals(connection, run, workspace_id, owner):
@@ -127,14 +140,65 @@ async def _plan(connection, workspace_id, run_id, user, *, writing=False):
     return plan, proposals, manifest
 
 
-def _render(root, documents, proposals):
+def _render(root, documents, proposals, comments):
     storage = LocalDocumentStorage(root)
     main = None
     for doc in documents:
         raw = storage.read(DocumentRevision(doc['sha256'], doc['byte_size']))
         if doc['position'] == 0:
             main = raw
-    return build_redline(main, proposals)
+    return build_redline(main, proposals, comments=comments)
+
+
+def _preview(root, primary, proposals):
+    raw = LocalDocumentStorage(root).read(
+        DocumentRevision(primary['sha256'], primary['byte_size'])
+    )
+    revision, package = validate_document(raw, PackageLimits())
+    document = map_document(package, revision)
+    comments = sum(e.kind == EventKind.COMMENT for e in document.events)
+    return dict(
+        blocked=blocked_changes(document, proposals),
+        comments=comments,
+        revisions=len(document.events) - comments,
+        partial=not document.coverage_complete,
+    )
+
+
+@router.get(_PATH)
+async def preview(
+    request: Request, workspace_id: UUID, run_id: UUID, user: Reader
+):
+    state = request.app.state
+    async with state.pool.connection() as connection:
+        plan, proposals, manifest = await _plan(
+            connection, workspace_id, run_id, user
+        )
+    try:
+        async with state.upload_slots:
+            inventory = await to_thread(
+                _preview,
+                state.settings.storage_root,
+                plan['documents'][0],
+                proposals,
+            )
+    except (OSError, StorageError, ValueError) as exc:
+        raise HTTPException(409, 'Confira o documento principal.') from exc
+    if manifest:
+        await _read(
+            LocalDocumentStorage(state.settings.storage_root / 'redlines'),
+            manifest,
+        )
+    return {
+        **inventory,
+        'manifest': manifest,
+        'review_digest': plan['review_digest'],
+    }
+
+
+def _check_comments(manifest, comments):
+    if manifest and manifest.get('comments', {}) != comments:
+        raise HTTPException(409, 'Já existe outra cópia. Atualize a revisão.')
 
 
 async def _read(store, manifest):
@@ -171,11 +235,14 @@ async def export(
             raise HTTPException(409, 'Atualize a revisão antes de exportar.')
     # Construir fora da transação. A revisão tem um único redline, mesmo
     # com chaves diferentes ou perda da resposta depois do commit.
+    if body.comments.keys() - {p['sha256'] for p in proposals}:
+        raise HTTPException(422, 'Comentário sem alteração aprovada.')
+    _check_comments(manifest, body.comments)
     if not manifest:
         try:
             async with state.upload_slots:
                 raw = await to_thread(
-                    _render, root, plan['documents'], proposals
+                    _render, root, plan['documents'], proposals, body.comments
                 )
         except (WriterError, StorageError, OSError) as exc:
             reason = (
@@ -191,9 +258,13 @@ async def export(
             )
             if current != plan:
                 raise HTTPException(409, 'As condições da revisão mudaram.')
+            _check_comments(manifest, body.comments)
             if not manifest:
                 manifest = dict(
-                    plan, sha256=revision.sha256, byte_size=revision.byte_size
+                    plan,
+                    comments=body.comments,
+                    sha256=revision.sha256,
+                    byte_size=revision.byte_size,
                 )
                 try:
                     await to_thread(store.save, revision, raw)

@@ -313,18 +313,37 @@ das propostas e do arquivo gerado, além dos identificadores das decisões.
 A cópia preserva comentários anteriores e pode conter metadados pessoais.
 Confira o arquivo antes de compartilhar. O manifesto é de uso interno.
 
-O Writer aplica substituições em parágrafos diretos do corpo do principal,
-cada uma dentro de um único nó de texto de um run simples. Aceita alterações
-não sobrepostas no mesmo nó e espaços inseparáveis U+00A0 e U+202F. Registra
-exclusões e inserções com autoria técnica e ativa o controle de alterações.
-Confere as projeções anterior e proposta após a escrita. Uma operação
-incompatível bloqueia a cópia inteira. Tabelas, alterações entre runs,
-interseções com eventos existentes, proteção ativa e configurações de
-rastreamento não reconhecidas ficam fora do recorte de edição.
+Antes de gerar, confira o inventário do principal e os trechos impedidos.
+Para enviar uma mensagem sobre a alteração, marque a opção junto à proposta
+e escreva até 1.000 caracteres em uma linha. A justificativa da decisão
+permanece interna. O comentário é visível no Word e também no manifesto.
+Ele abrange a exclusão e a inserção para acompanhar o texto se a outra
+parte aceitar ou rejeitar a mudança. Confira o texto antes da publicação,
+pois a cópia é única por revisão.
+
+O Writer substitui trechos em parágrafos do corpo e células simples do
+principal. Pode unir segmentos contíguos com formatação compatível.
+A proposta preserva palavras e números inteiros ao reduzir o texto comum
+antes do cálculo do hash. Tabulações, outros nós de texto e marcadores de
+paginação adjacentes são preservados. O Writer registra exclusões e inserções
+com autoria técnica, ativa o controle de alterações e confere as projeções
+anterior e proposta. Uma operação incompatível bloqueia a cópia inteira.
+Não edite trechos com estilos mistos, eventos sobrepostos, proteção ativa
+ou configurações de rastreamento não reconhecidas.
+
+Conclua os jobs de análise em andamento antes de atualizar para o fluxo
+v5. Os resultados históricos preservam as propostas originais. A leitura
+mantém as limitações de metadados modernos de comentários no relatório.
+Somente listas reconhecidas sem conteúdo textual deixam de bloquear a
+avaliação semântica. Estruturas desconhecidas e partes materiais sem
+interpretação continuam limitando a cobertura.
 
 O comando é explícito e síncrono, separado de `reviews.resume`. Em
 `/api/v1/workspaces/{workspace_id}/reviews/{run_id}`, use `POST /redline`
 com CSRF, `Idempotency-Key` UUID e `review_digest` obtido em `GET /decisions`.
+Use `GET /redline` para conferir o inventário e a publicação existente.
+O campo opcional `comments` no POST associa o SHA-256 da proposta aprovada
+à mensagem pública. Uma repetição com mensagens diferentes retorna 409.
 Cada revisão tem uma única cópia imutável, inclusive após nova solicitação
 com chave diferente. Use `GET /redline/{sha256}` para o download. A API
 revalida a revisão, as fontes e a alçada antes de publicar e de baixar.
