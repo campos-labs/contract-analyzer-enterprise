@@ -1,7 +1,6 @@
 """Avaliação focal de uma regra sobre unidades DOCX congeladas."""
 
 import json
-import re
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from datetime import date
@@ -19,6 +18,7 @@ from pydantic import (
 
 from ..documents.anchors import Anchor, AnchorError, make_anchor
 from ..documents.model import DocumentMap, DocumentRole, Projection
+from ..documents.writer import editable, valid_replacement
 
 PROMPT_VERSION = 'focal-2'
 _REF = Annotated[str, StringConstraints(min_length=1, max_length=256)]
@@ -233,41 +233,17 @@ def _covers(citation: Evidence, target: Evidence) -> bool:
     )
 
 
-def _editable(document: ScopedDocument, anchor: Anchor) -> bool:
-    if (
-        document.role != DocumentRole.PRIMARY
-        or anchor.part != document.document.main_part
-        or len(anchor.source_slices) != 1
-    ):
-        return False
-    # Um nó de texto em parágrafo direto do corpo. Wrappers e revisões
-    # precisam de um contrato de edição mais amplo.
-    if not re.fullmatch(
-        r'/w:document\[1\]/w:body\[1\]/w:p\[\d+\]/w:r\[\d+\]/w:t\[\d+\]',
-        anchor.source_slices[0].locator,
-    ):
-        return False
-    return not any(
-        region.unit_id == anchor.unit_id
-        and region.projection == anchor.projection
-        and region.start < anchor.end
-        and anchor.start < region.end
-        for event in document.document.events
-        for region in event.ranges
-    )
-
-
 def _propose(
     replacement: _Replace, evidence: tuple[Evidence, ...], documents, texts
 ) -> ChangeProposal:
     target = _resolve_quote(replacement.target, documents, texts)
     anchor, after = target.anchor, replacement.after
     if (
-        not _editable(documents[target.document_reference], anchor)
+        documents[target.document_reference].role != DocumentRole.PRIMARY
+        or not editable(documents[target.document_reference].document, anchor)
         or not any(_covers(citation, target) for citation in evidence)
-        or not after.strip()
         or after == anchor.text
-        or not after.isprintable()
+        or not valid_replacement(after)
     ):
         raise AnchorError('Substituição fora do recorte verificável.')
     content = {
