@@ -160,6 +160,11 @@ def _preview(root, primary, proposals):
     return dict(
         blocked=blocked_changes(document, proposals),
         comments=comments,
+        unanchored=sum(
+            e.kind == EventKind.COMMENT and not e.ranges
+            for e in document.events
+        ),
+        partial_text=not document.textual_coverage_complete,
         revisions=len(document.events) - comments,
         partial=not document.coverage_complete,
     )

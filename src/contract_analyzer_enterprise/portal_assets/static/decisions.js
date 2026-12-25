@@ -164,10 +164,15 @@ async function previewRedline(parent, reviewPath, row, key) {
     summary.textContent = error.message;
     return;
   }
+  showRedline(panel, summary, row, approved, path, key, inventory);
+}
+
+function showRedline(panel, summary, row, approved, path, key, inventory) {
   const blocked = Object.keys(inventory.blocked).length;
   const published = inventory.manifest;
   summary.textContent = 'Versão ' + row.version + ' · Aprovadas: ' + approved.length +
-    ' · Compatíveis: ' + (approved.length - blocked) + ' · Impedidas: ' + blocked;
+    (published ? ' · Aplicadas: ' + published.changes.length :
+      ' · Prontas para aplicar: ' + (approved.length - blocked)) + ' · Impedidas: ' + blocked;
   const fields = new Map();
   for (const {result} of approved) {
     const {anchor, after} = result.proposal;
@@ -212,12 +217,15 @@ async function previewRedline(parent, reviewPath, row, key) {
   append(panel, 'h4', 'Antes de compartilhar');
   append(panel, 'p', 'Comentários identificados no original: ' + inventory.comments +
     '. Eventos de revisão: ' + inventory.revisions + '.' +
-    (inventory.partial ? ' Inspeção parcial. Confira outras partes no Word.' : '') +
+    (inventory.unanchored ? ' Sem trecho confirmado: ' + inventory.unanchored + ' comentário(s).' : '') +
+    (inventory.partial_text ? ' Há trechos com leitura incompleta. Confira o original no Word.' :
+      inventory.partial ? ' Alguns metadados de comentários têm leitura parcial.' : '') +
     ' A cópia preserva metadados e não foi sanitizada. O manifesto é interno.');
   const status = append(panel, 'p', '');
   status.setAttribute('role', 'status');
   if (published) {
-    status.textContent = 'Cópia já gerada. O documento original permanece intacto.';
+    panel.querySelector('h3').textContent = 'Cópia para negociação';
+    status.textContent = 'Cópia gerada. O documento original permanece intacto.';
     showDownloads(published);
     return;
   }
@@ -248,9 +256,8 @@ async function previewRedline(parent, reviewPath, row, key) {
       const data = {review_digest: row.review_digest, comments};
       const {manifest} = await api(path, {method: 'POST', key, data});
       if (!panel.isConnected) return;
-      button.remove();
-      status.textContent = 'Cópia gerada. O documento original permanece intacto.';
-      showDownloads(manifest);
+      panel.replaceChildren(panel.querySelector('h3'), summary);
+      showRedline(panel, summary, row, approved, path, key, {...inventory, manifest});
     } catch (error) {
       disable(false);
       status.textContent = error.message + ' Atualize a revisão antes de tentar novamente.';
