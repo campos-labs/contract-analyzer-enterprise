@@ -145,3 +145,33 @@ def test_styled_table_cell_and_multiple_changes_over_shared_runs(tmp_path):
         run.find('w:rPr/w:b', NS) is not None
         for run in pkg.trees[MAIN].findall('.//w:r', NS)
     )
+
+
+@pytest.mark.parametrize('table', [False, True])
+def test_split_amount_preserves_adjacent_deadlines(tmp_path, table):
+    path = tmp_path / 'prazos.docx'
+    body = (
+        '<w:p><w:r><w:t>O pagamento passa de 18 para 2</w:t></w:r>'
+        '<w:r><w:t>8 dias após o aceite.</w:t></w:r></w:p>'
+    )
+    if table:
+        body = '<w:tbl><w:tr><w:tc>' + body + '</w:tc></w:tr></w:tbl>'
+    rewrite_body(
+        path, body + '<w:p><w:r><w:t>Suporte por 18 dias.</w:t></w:r></w:p>'
+    )
+    raw = path.read_bytes()
+    proposal = _proposal(raw, '28', '21')
+    result = build_redline(
+        raw, [proposal], comments={proposal['sha256']: 'Conferir prazo.'}
+    )
+    document, pkg = _read(result)
+    assert [
+        unit.proposed_view.text
+        for unit in document.units
+        if unit.proposed_view
+    ] == [
+        'O pagamento passa de 18 para 21 dias após o aceite.',
+        'Suporte por 18 dias.',
+    ]
+    assert pkg.trees[MAIN].find('.//w:del/w:r/w:delText', NS).text == '28'
+    assert pkg.trees[MAIN].find('.//w:ins/w:r/w:t', NS).text == '21'

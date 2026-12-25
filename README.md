@@ -337,6 +337,11 @@ mantém as limitações de metadados modernos de comentários no relatório.
 Somente listas reconhecidas sem conteúdo textual deixam de bloquear a
 avaliação semântica. Estruturas desconhecidas e partes materiais sem
 interpretação continuam limitando a cobertura.
+Quando um campo complexo sem aninhamento está inteiramente
+delimitado dentro de uma única exclusão rastreada, as duas projeções
+do parágrafo permanecem incompletas. Os demais parágrafos independentes
+podem ser consultados. Delimitadores ambíguos entre revisões mantêm o
+bloqueio conservador. O leitor não executa instruções de campos.
 
 O comando é explícito e síncrono, separado de `reviews.resume`. Em
 `/api/v1/workspaces/{workspace_id}/reviews/{run_id}`, use `POST /redline`

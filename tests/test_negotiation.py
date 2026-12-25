@@ -100,3 +100,30 @@ def test_no_overwriting_unrelated_part(principal):
     prazo = writer._proposal(raw, '45', '30')
     with pytest.raises(WriterError):
         build_redline(raw, [prazo], comments={prazo['sha256']: 'A'})
+
+
+def test_deleted_field_does_not_detach_comment_in_other_paragraph(principal):
+    change = writer._proposal(principal, '45', '30')
+    raw = build_redline(
+        principal, [change], comments={change['sha256']: 'Aprovado.'}
+    )
+    with ZipFile(BytesIO(raw)) as source:
+        parts = {name: source.read(name) for name in source.namelist()}
+    body = etree.fromstring(parts[MAIN])
+    field = etree.fromstring(
+        f'<w:p xmlns:w="{NS["w"]}"><w:del w:id="501" w:author="Teste">'
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        '<w:r><w:delInstrText>DATE</w:delInstrText></w:r>'
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        '</w:del></w:p>'
+    )
+    body.find('.//w:p', NS).addprevious(field)
+    parts[MAIN] = etree.tostring(body)
+    doc, _ = writer._read(package_bytes(parts))
+    assert not doc.textual_coverage_complete
+    (comment,) = [ev for ev in doc.events if ev.kind == EventKind.COMMENT]
+    assert {span.projection for span in comment.ranges} == {
+        'baseline_view',
+        'proposed_view',
+    }
+    assert {span.unit_id for span in comment.ranges} == {doc.units[1].id}

@@ -237,3 +237,63 @@ def test_alternative_paragraphs_cannot_form_a_trusted_field_interval(tmp_path):
         item.code == 'malformed_field_boundary'
         for item in document.limitations
     )
+
+
+def _deleted(content):
+    return f'<w:del w:id="7" w:author="Teste">{content}</w:del>'
+
+
+def test_deleted_fields_preserve_independent_paragraphs(tmp_path):
+    field = (
+        _marker('begin')
+        + '<w:r><w:delInstrText> HYPERLINK "https://example.invalid" '
+        '</w:delInstrText></w:r>'
+        + _marker('separate')
+        + '<w:r><w:delText>Contato</w:delText></w:r>'
+        + _marker('end')
+    )
+    doc = _read_fields(
+        tmp_path,
+        _paragraph(_text('Antes')),
+        _paragraph(_text('Aqui'), _deleted(field * 9)),
+        _paragraph(_text('Depois')),
+        _paragraph(_text('Prazo')),
+    )
+    assert not doc.textual_coverage_complete
+    for projection in Projection:
+        for i, unit in enumerate(doc.units):
+            view = getattr(unit, projection.value)
+            assert view.complete == (i != 1)
+            if i != 1:
+                assert make_anchor(doc, unit.id, projection, 0, 1)
+            else:
+                with pytest.raises(AnchorError):
+                    make_anchor(doc, unit.id, projection, 0, 1)
+
+
+@pytest.mark.parametrize(
+    'content',
+    [
+        _deleted(_marker('begin')),
+        _deleted(_marker('begin')) + _marker('end'),
+        _marker('begin') + _deleted(_marker('end')),
+        _deleted(_marker('begin') * 2 + _marker('end') * 2),
+        _deleted(_marker('begin') + _marker('separate') * 2 + _marker('end')),
+        _marker('begin')
+        + _deleted(_marker('begin') + _marker('end'))
+        + _marker('end'),
+        _deleted('<w:ins>' + _marker('begin') + _marker('end') + '</w:ins>'),
+    ],
+)
+def test_ambiguous_deleted_fields_remain_blocked(tmp_path, content):
+    doc = _read_fields(
+        tmp_path,
+        _paragraph(_text('Antes')),
+        _paragraph(content),
+        _paragraph(_text('Depois')),
+    )
+    assert all(
+        not getattr(u, projection.value).complete
+        for u in doc.units
+        for projection in Projection
+    )

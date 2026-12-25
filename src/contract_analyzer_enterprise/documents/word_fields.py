@@ -70,6 +70,13 @@ def field_limitations(
     for node in _field_content(story):
         if node.tag == w('p'):
             state.paragraph(node)
+        elif node.tag == w('del'):
+            # O campo só existe na base. Não alterar a pilha nem as
+            # fronteiras de campos comuns às duas projeções.
+            if state.stack or node.getparent() is not state.current:
+                state.ambiguous = True
+            else:
+                state.affected.setdefault(state.current, FIELD_LIMITATION)
         else:
             state.marker(node)
     for start, _separated in state.stack:
@@ -83,14 +90,50 @@ def _field_content(story: etree._Element) -> Iterator[etree._Element]:
     walker = etree.iterwalk(
         story,
         events=('start',),
-        tag=(w('p'), w('fldChar'), w('txbxContent')),
+        tag=(w('p'), w('fldChar'), w('txbxContent'), w('del')),
     )
     for _event, node in walker:
         if node.tag == w('txbxContent'):
             # Caixas de texto são outra story, já inventariada pelo leitor.
             walker.skip_subtree()
+        elif node.tag == w('del'):
+            if node.find(
+                './/' + w('fldChar')
+            ) is not None and _closed_deletion(node, node.getparent()):
+                yield node
+                walker.skip_subtree()
         else:
             yield node
+
+
+def _closed_deletion(deletion, paragraph):
+    """Provar apenas campos planos e completos numa exclusão direta."""
+    if (
+        paragraph is None
+        or paragraph.tag != w('p')
+        or not _plain_paragraph(paragraph)
+        or any(run.tag != w('r') for run in deletion)
+    ):
+        return False
+    opened = separated = False
+    for run in deletion:
+        for child in run:
+            if child.tag in {w('delInstrText'), w('delText'), w('rPr')}:
+                if child.find('.//' + w('fldChar')) is not None:
+                    return False
+                continue
+            if child.tag != w('fldChar') or len(child):
+                return False
+            kind = value(child, 'fldCharType')
+            if kind == 'begin' and not opened:
+                opened, separated = True, False
+            elif kind == 'separate' and opened and not separated:
+                separated = True
+            elif kind == 'end' and opened:
+                opened = False
+            else:
+                return False
+    return not opened
 
 
 def _plain_marker(marker: etree._Element, paragraph: etree._Element) -> bool:
@@ -103,6 +146,10 @@ def _plain_marker(marker: etree._Element, paragraph: etree._Element) -> bool:
         parent = parent.getparent()
         if parent is None:
             return False
+    return _plain_paragraph(paragraph)
+
+
+def _plain_paragraph(paragraph):
     return all(
         ancestor.tag in {w('document'), w('body'), w('tbl'), w('tr'), w('tc')}
         for ancestor in paragraph.iterancestors()
