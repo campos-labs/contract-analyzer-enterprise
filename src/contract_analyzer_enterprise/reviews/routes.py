@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, StringConstraints
 
 from .. import workspaces
 from ..identity import require_mutation_user, require_user
-from . import decision_routes, focal
+from . import decision_routes, focal, redlines
 from .rule_checks import Checks
 
 
@@ -27,6 +27,7 @@ def _private(response: Response) -> None:
 
 router = APIRouter(prefix='/api/v1', dependencies=[Depends(_private)])
 router.include_router(decision_routes.router)
+router.include_router(redlines.router)
 Reader = Annotated[UUID, Depends(require_user)]
 Writer = Annotated[UUID, Depends(require_mutation_user)]
 UnitId = Annotated[

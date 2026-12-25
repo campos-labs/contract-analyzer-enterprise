@@ -254,6 +254,7 @@ async def decisions(
         items = await _items(connection, run, workspace_id)
         return {
             'workspace': run['workspace'],
+            'review_digest': run['review_digest'],
             'version': run['version'],
             'party': run['snapshot'].get('party'),
             'documents': run['snapshot']['documents'],

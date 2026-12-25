@@ -153,7 +153,7 @@ def plan_scope(documents: tuple[ScopedDocument, ...], mode: Mode) -> Scope:
                 unavailable.append(key)
             elif view.text.strip():
                 texts[key] = view.text
-        if mode == 'full' and not doc.document.coverage_complete:
+        if mode == 'full' and not doc.document.textual_coverage_complete:
             limitations.append(f'{doc.reference}: leitura documental parcial.')
     if mode == 'full':
         requested = set(texts)

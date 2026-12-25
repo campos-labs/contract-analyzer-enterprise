@@ -40,6 +40,7 @@ class TextSegment:
     end: int
     locator: str
     text: str
+    edit_group: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +102,16 @@ class DocumentMap:
     units: tuple[DocumentUnit, ...]
     events: tuple[DocumentEvent, ...] = ()
     limitations: tuple[Limitation, ...] = ()
+    editing_blocker: str | None = None
 
     @property
     def coverage_complete(self) -> bool:
         return not any(item.affects_coverage for item in self.limitations)
+
+    @property
+    def textual_coverage_complete(self) -> bool:
+        """A conversa pode estar incompleta mesmo com o texto disponível."""
+        return not any(
+            item.affects_coverage and item.code != 'modern_comments_metadata'
+            for item in self.limitations
+        )
