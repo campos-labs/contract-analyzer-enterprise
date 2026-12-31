@@ -67,8 +67,9 @@ class SubmissionOriginals:
             # ou o commit anterior pode ter ocorrido sem resposta do banco.
             cursor = await connection.execute(
                 'SELECT DISTINCT sha256 FROM cae_domain.document_revisions '
-                'WHERE sha256 = ANY(%s)',
-                ([revision.sha256 for revision in self._created],),
+                'WHERE sha256 = ANY(%s) UNION SELECT sha256 FROM '
+                'cae_domain.return_files WHERE sha256 = ANY(%s)',
+                ([revision.sha256 for revision in self._created],) * 2,
             )
             referenced = {row['sha256'] for row in await cursor.fetchall()}
             for revision in self._created:

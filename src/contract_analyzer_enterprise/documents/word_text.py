@@ -115,11 +115,74 @@ class _CommentRange:
     invalid: bool = False
 
 
+def _marker_parent(marker: etree._Element) -> etree._Element | None:
+    """Local do marcador, admitindo referências apenas em runs próprios."""
+    parent = marker.getparent()
+    if len(marker) or parent is None:
+        return None
+    if marker.tag == w('commentReference'):
+        if parent.tag != w('r') or marker.getnext() is not None:
+            return None
+        props = marker.getprevious()
+        if props is not None and (
+            props.tag != w('rPr') or props.getprevious() is not None
+        ):
+            return None
+        parent = parent.getparent()
+    return parent
+
+
+@dataclass(frozen=True, slots=True)
+class _DeletedMarkers:
+    validated: frozenset[str] = frozenset()
+    references: frozenset[str] = frozenset()
+
+
+def deleted_comment_markers(
+    body: etree._Element, comments: etree._Element | None
+) -> _DeletedMarkers:
+    """Validar a sequência de marcadores da parte antes de ler exclusões."""
+    if comments is None or comments.tag != w('comments'):
+        return _DeletedMarkers()
+    counts = Counter(value(c, 'id') for c in comments.findall(w('comment')))
+    order = (
+        w('commentRangeStart'),
+        w('commentRangeEnd'),
+        w('commentReference'),
+    )
+    stages: Counter[str] = Counter()
+    deleted = set()
+    references = set()
+    for marker in body.iter(*order):
+        cid = value(marker, 'id')
+        if not cid or not cid.isdecimal() or counts[cid] != 1:
+            continue
+        parent = _marker_parent(marker)
+        if parent is not None and parent.tag == w('del'):
+            deleted.add(cid)
+            if marker.tag == w('commentReference'):
+                references.add(cid)
+            parent = parent.getparent()
+        step = stages[cid]
+        if (
+            parent is None
+            or parent.tag != w('p')
+            or not 0 <= step < len(order)
+            or marker.tag != order[step]
+        ):
+            stages[cid] = -1
+        else:
+            stages[cid] += 1
+    valid = frozenset(cid for cid in deleted if stages[cid] == len(order))
+    return _DeletedMarkers(valid, valid & references)
+
+
 @dataclass(slots=True)
 class CommentRanges:
     records: dict[str, _CommentRange] = field(default_factory=dict)
     active: set[str] = field(default_factory=set)
     remaining_spans: int = MAX_COMMENT_SPANS
+    deleted: _DeletedMarkers = _DeletedMarkers()
 
     def gap(self) -> None:
         for comment_id in self.active:
@@ -190,6 +253,13 @@ class ParagraphText:
             self._offsets(),
             strict=True,
         ):
+            # Com a referência viva, o Word conserva o trecho sobrevivente
+            # mesmo se um dos delimitadores estiver na exclusão.
+            if (
+                projection is Projection.PROPOSED
+                and comment_id in self.comments.deleted.references
+            ):
+                continue
             if start < end:
                 if not self.comments.remaining_spans:
                     record.invalid = True
@@ -345,7 +415,9 @@ class ParagraphText:
 
     def _revision(self, node: etree._Element, path: str) -> None:
         word_id = value(node, 'id')
-        if word_id is None or not _supports_text_revision(node):
+        if word_id is None or not _supports_text_revision(
+            node, self.comments.deleted.validated
+        ):
             self._gap('unsupported_text_revision', path)
             return
         deleted = node.tag == w('del')
@@ -355,6 +427,8 @@ class ParagraphText:
         for run, run_path in children(node, path):
             if run.tag == w('r'):
                 self._run(run, run_path, revision=projection)
+            else:
+                self._comment(run, run_path)
         end = builder.offset
         text = ''.join(
             segment.text for segment in builder.segments[first_segment:]
@@ -378,7 +452,9 @@ class ParagraphText:
         )
 
 
-def _supports_text_revision(node: etree._Element) -> bool:
+def _supports_text_revision(
+    node: etree._Element, deleted_ids: frozenset[str]
+) -> bool:
     """Support only direct inline run changes with understood children."""
     text_tag = w('delText') if node.tag == w('del') else w('t')
     permissible = {
@@ -388,25 +464,33 @@ def _supports_text_revision(node: etree._Element) -> bool:
         RENDERED_PAGE_BREAK,
         *RUN_SEPARATORS,
     }
-    return bool(len(node)) and all(
-        run.tag == w('r')
-        and all(
-            child.tag in permissible
-            and (
-                not len(child)
-                or (
-                    child.tag == w('rPr')
-                    and not any(
-                        descendant.tag in STRUCTURAL_REVISIONS
-                        for descendant in child.iterdescendants()
-                    )
-                )
-            )
-            and (
-                child.tag != w('br')
-                or value(child, 'type') in {None, 'textWrapping'}
-            )
-            for child in run
+
+    def marker(child: etree._Element) -> bool:
+        return (
+            node.tag == w('del')
+            and child.tag in RANGE_MARKERS
+            and value(child, 'id') in deleted_ids
         )
-        for run in node
-    )
+
+    for run in node:
+        if marker(run):
+            continue
+        if run.tag != w('r'):
+            return False
+        for child in run:
+            if child.tag not in permissible and not marker(child):
+                return False
+            if len(child) and (
+                child.tag != w('rPr')
+                or any(
+                    descendant.tag in STRUCTURAL_REVISIONS
+                    for descendant in child.iterdescendants()
+                )
+            ):
+                return False
+            if child.tag == w('br') and value(child, 'type') not in {
+                None,
+                'textWrapping',
+            }:
+                return False
+    return bool(len(node))

@@ -361,6 +361,56 @@ resíduos, pare os escritores e confira todos os hashes com
 `SELECT manifest->>'sha256' FROM cae_domain.redlines`. Se faltar uma cópia
 já registrada ou houver corrupção, restaure o par banco e volume.
 
+### Devoluções e histórico
+
+Antes de atualizar, deixe os jobs de revisão em andamento terminarem.
+Aplique `009_returns.sql` pelo migrador antes de iniciar API e worker da
+nova versão. O workflow 6 altera a leitura de revisões comentadas. Uma
+execução antiga interrompida não continua com o novo plano. Os resultados
+persistidos continuam disponíveis.
+
+Em **Devoluções e histórico**, o proprietário ativo seleciona a cópia de
+origem e envia o principal recebido. Por padrão, a devolução conserva os
+anexos daquela rodada. Para acrescentar, substituir ou retirar anexos,
+confirme o conjunto completo e a numeração contratual. A troca de apenas
+um anexo também requer nova versão. A alçada de aprovação isolada não
+concede acesso aos arquivos.
+
+O recebimento guarda uma candidata sem substituir a versão atual nem
+chamar o modelo. Confira original, enviado e recebido. Para um retorno
+antigo, confira também o que mudará frente à versão atual. Se a numeração
+de anexos atuais não estiver confirmada, confira os originais manualmente.
+A comparação é calculada sob demanda e limitada a 1.500 blocos por documento,
+500 diferenças por comparação e 3.000 caracteres por trecho exibido.
+Repetições, deslocamentos, estilos herdados, comentários e eventos do Word
+podem exigir conferência nos arquivos. Não há renderização completa de
+estilos ou garantia de correspondência por posição ou ID do Word.
+
+**Adotar como versão atual** agenda uma inspeção sem IA e torna as análises
+anteriores históricas. Se a versão mudar durante a conferência, atualize a
+comparação. A análise posterior é solicitada separadamente, sem transferir
+aprovações. Um aceite parcial pode ser recebido e adotado para investigação.
+A adoção não resolve marcas pendentes nem autoriza consolidar o contrato.
+A redação personalizada continua no Word. A geração de clean e o
+encerramento revalidado pertencem à #27.
+
+API em `/api/v1/workspaces/{workspace_id}/returns`, com sessão do
+proprietário, proteção CSRF e `Idempotency-Key` nos comandos.
+
+- `GET` lista envios, manifestos e devoluções. Os arquivos históricos em
+  `GET /sources/{run_id}/word` e `GET /sources/{run_id}/files/{position}`
+  preservam os bytes de origem mesmo após perda de elegibilidade para
+  exportação corrente. A posição zero é o principal.
+- `POST` multipart recebe `run_id`, `principal` e, se
+  `replace_attachments=true`, arquivos `attachments` e seus números
+  de 1 a 8 separados por vírgulas em `annex_numbers`. Lista vazia com
+  substituição explícita remove os anexos.
+- `GET /{id}` compara a candidata. `GET /{id}/files/{position}` baixa
+  seus documentos. `POST /{id}/adopt` exige `expected_version` e,
+  se a origem for antiga, `confirm_outdated=true`. Repita o mesmo comando
+  e chave após perda da resposta. Outra adoção concorrente exige nova
+  conferência. Inclua candidatas ainda não adotadas na retenção e no backup.
+
 ### Operação e recuperação
 
 ```bash
@@ -401,7 +451,7 @@ um backup. Liste os hashes protegidos no banco:
 ```bash
 docker compose exec -T db psql -X -At -v ON_ERROR_STOP=1 \
   -U contract_analyzer -d contract_analyzer \
-  -c 'SELECT DISTINCT sha256 FROM cae_domain.document_revisions ORDER BY sha256'
+  -c 'SELECT sha256 FROM cae_domain.document_revisions UNION SELECT sha256 FROM cae_domain.return_files ORDER BY sha256'
 ```
 
 Em `originals/`, preserve todo `<sha256>.docx` da lista, inclusive os

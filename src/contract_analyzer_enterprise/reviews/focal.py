@@ -13,7 +13,7 @@ from ..documents.opc import PackageError
 from ..documents.storage import StorageError
 from ..jobs import enqueue_focal
 from ..settings import Settings
-from . import continuity, workflow
+from . import continuity, returns, workflow
 from .context import Mode, annex_numbers
 from .decisions import review_digest
 from .gemini import GeminiAdapter, GeminiError
@@ -119,6 +119,9 @@ async def schedule(
         revisions = await workspaces._revisions(
             connection, command.inspection_id
         )
+        adopted = await returns.adopted_files(
+            connection, command.workspace_id, command.inspection_id, revisions
+        )
         snapshot = {
             'documents': [
                 {**revision, 'id': str(revision['id'])}
@@ -128,6 +131,12 @@ async def schedule(
             'as_of': datetime.now(UTC).date().isoformat(),
         }
         _bind_annexes(snapshot, inspection['report'], command)
+        if adopted and [d['annex_number'] for d in adopted[1:]] != [
+            d['annex_number'] for d in snapshot['documents'][1:]
+        ]:
+            raise FocalConflict(
+                'Confira a numeração dos anexos da devolução adotada.'
+            )
         snapshot['model']['input_byte_limit'] = (
             settings.review_input_byte_limit
         )

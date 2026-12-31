@@ -68,3 +68,21 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .redline > div { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; }
 .redline a { color: #174581; font-weight: 600; }
 .redline label { display: flex; align-items: center; gap: .4rem; margin-bottom: .4rem; }
+
+#returns { overflow-wrap: anywhere; }
+#returns details { margin: .75rem 0; }
+#returns h4 { margin: 0 0 .75rem; }
+#returns form { margin: 1rem 0; }
+#returns [role=status]:empty { display: none; }
+#returns [role=status] { color: #753611; }
+#returns .return-alert {
+  padding: .75rem 1rem; border-left: 4px solid #b86216;
+  background: #fff1dc; color: #753611;
+}
+.return-links { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; margin-top: .5rem; }
+.return-links a { color: #174581; }
+.return-grid { display: flex; gap: .5rem; margin-top: .5rem; }
+.return-grid > div { flex: 1; min-width: 0; padding: .8rem; border-radius: .4rem; background: #f3f5f8; }
+.return-grid > div:last-child { background: #e9f2ff; }
+.return-grid p { margin: .3rem 0 0; white-space: pre-wrap; }
+@media (max-width: 42rem) { .return-grid { flex-direction: column; } }
