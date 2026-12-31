@@ -1,5 +1,6 @@
 """Devoluções autenticadas no PostgreSQL com o Writer e provedor controlado."""
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from threading import Barrier
@@ -163,3 +164,86 @@ def test_annex_only_and_rollback(negotiation, tmp_path, monkeypatch):
         assert failed.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
     assert client.get(detail).json()['adopted_version'] is None
     assert _adopt(negotiation, item, manifest['version']).is_success
+
+
+def test_historical_download_requires_current_access(
+    negotiation, review, database
+):
+    client, base, _, manifest = negotiation
+    path, owner, _, publisher = review
+    src = base + '/sources/' + manifest['run_id'] + '/word'
+    sent = client.get(src)
+    assert sent.is_success
+    item = red.decisions._items(client, path)['responsavel']
+    red.decisions._withdraw(client, publisher, item)
+    db._login(client, owner)
+    assert client.get(src).content == sent.content
+    database.execute(
+        'UPDATE cae_domain.users SET active=false WHERE username=%s', (owner,)
+    )
+    assert client.get(src).status_code == HTTPStatus.UNAUTHORIZED
+
+
+def test_failed_compensation_preserves_storage_error(
+    negotiation, tmp_path, monkeypatch, caplog
+):
+    async def fail_publish(*args):
+        raise OSError('falha de publicação')
+
+    async def fail_compensation(*args):
+        raise RuntimeError('falha de limpeza')
+
+    monkeypatch.setattr(
+        workspaces.SubmissionOriginals, 'publish', fail_publish
+    )
+    monkeypatch.setattr(
+        workspaces.SubmissionOriginals, 'compensate', fail_compensation
+    )
+    response = _send(negotiation, _doc(tmp_path, 'Prazo de 31 dias.'))
+    assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+    assert 'Falha ao compensar' in caplog.text
+
+
+def test_review_rechecks_adopted_annex_number(
+    negotiation, tmp_path, database, dsn
+):
+    client, base, token, manifest = negotiation
+    raw = _doc(tmp_path, 'Nova minuta')
+    annex = _doc(tmp_path, 'Anexo Comercial')
+    item = _send(negotiation, raw, annex=annex).json()['id']
+    inspection = _adopt(negotiation, item, manifest['version']).json()[
+        'command_id'
+    ]
+    with db._worker(dsn, tmp_path):
+        deadline = time.monotonic() + 20
+        while not db._report_timestamp(database, inspection):
+            assert time.monotonic() < deadline
+            time.sleep(0.2)
+
+    def schedule():
+        return client.post(
+            base.removesuffix('/returns') + '/reviews',
+            headers=_headers(token, None),
+            json={
+                'inspection_id': inspection,
+                'authorized_for_gemini': True,
+                'mode': 'full',
+                'annexes': [4],
+            },
+        )
+
+    response = schedule()
+    assert response.status_code == HTTPStatus.CONFLICT
+    assert 'numeração' in response.text
+    database.execute(
+        'UPDATE cae_domain.return_files SET annex_number=4 '
+        'WHERE return_id=%s AND position=1',
+        (item,),
+    )
+    response = schedule()
+    assert response.status_code == HTTPStatus.CONFLICT
+    assert 'divergente' in response.text
+    assert not database.execute(
+        'SELECT 1 FROM cae_domain.focal_runs WHERE inspection_id=%s',
+        (inspection,),
+    ).fetchone()

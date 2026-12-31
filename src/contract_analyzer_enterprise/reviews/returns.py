@@ -1,6 +1,7 @@
 """Vínculo permanente ao envio. A adoção é uma transação separada."""
 
 import json
+import logging
 from asyncio import to_thread
 from dataclasses import dataclass
 from hashlib import sha256
@@ -12,6 +13,8 @@ from .. import workspaces
 from ..documents.model import DocumentRevision
 from ..documents.storage import LocalDocumentStorage, StorageError
 from ..submission_originals import SubmissionOriginals
+
+logger = logging.getLogger(__name__)
 
 
 async def owner(conn, workspace, user, *, lock=False):
@@ -97,20 +100,38 @@ async def files(conn, receipt_id):
 
 
 async def current_files(conn, workspace, version):
-    # Sem adoção anterior não há necessariamente uma numeração confirmada.
     cursor = await conn.execute(
         """
-        SELECT d.position,d.sha256,d.byte_size,f.annex_number
-        FROM cae_domain.inspections i
-        JOIN cae_domain.document_revisions d ON i.id=d.inspection_id
-        LEFT JOIN cae_domain.return_adoptions a ON a.inspection_id=i.id
-        LEFT JOIN cae_domain.return_files f
-          ON f.return_id=a.return_id AND f.position=d.position
-        WHERE i.workspace_id=%s AND i.version=%s ORDER BY d.position
+        SELECT id FROM cae_domain.inspections
+        WHERE workspace_id=%s AND version=%s
         """,
         (workspace, version),
     )
-    return await cursor.fetchall()
+    inspection_id = (await cursor.fetchone())['id']
+    revisions = await workspaces._revisions(conn, inspection_id)
+    adopted = await adopted_files(conn, workspace, inspection_id, revisions)
+    return adopted if adopted is not None else revisions
+
+
+async def adopted_files(conn, workspace, inspection_id, revisions):
+    """Revalidar a origem da numeração antes de comparar ou reanalisar."""
+    cursor = await conn.execute(
+        """
+        SELECT return_id FROM cae_domain.return_adoptions
+        WHERE inspection_id=%s
+        """,
+        (inspection_id,),
+    )
+    if not (adoption := await cursor.fetchone()):
+        return None
+    receipt = await receipts(conn, workspace, adoption['return_id'])
+    source = await sources(conn, workspace, receipt['run_id'])
+    docs = await bound_files(conn, receipt, source)
+    if [(d['position'], revision(d)) for d in docs] != [
+        (d['position'], revision(d)) for d in revisions
+    ]:
+        raise HTTPException(409, 'Inspeção divergente da devolução adotada.')
+    return docs
 
 
 def revision(doc):
@@ -137,7 +158,10 @@ async def receive(pool, workspace, user, command):
             await owner(conn, workspace, user, lock=True)
             return await _record(conn, workspace, user, command)
     except BaseException:
-        await command.originals.compensate(pool)
+        try:
+            await command.originals.compensate(pool)
+        except Exception:
+            logger.exception('Falha ao compensar o envio da devolução.')
         raise
 
 
@@ -153,7 +177,9 @@ def _binding(source, numbers, revisions):
 async def bound_files(conn, receipt, source):
     docs = await files(conn, receipt['id'])
     binding = _binding(
-        source, receipt['annex_numbers'], [revision(d) for d in docs]
+        source,
+        [d['annex_number'] for d in docs[1:]],
+        [revision(d) for d in docs],
     )
     if binding != receipt['fingerprint'] or any(
         d['position'] != i for i, d in enumerate(docs)
