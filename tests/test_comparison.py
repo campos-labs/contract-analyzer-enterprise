@@ -219,3 +219,27 @@ def test_shifted_labels_and_blank_blocks_keep_format_checks():
         'Inclusão',
         'Formatação',
     }
+
+
+def test_moved_end_of_comment_spanning_two_blocks():
+    def clause(extra):
+        end = (
+            '<w:commentRangeEnd w:id="0"/>'
+            '<w:r><w:commentReference w:id="0"/></w:r>'
+        )
+        qualifier = '<w:r><w:t> úteis</w:t></w:r>'
+        return _comment(
+            0,
+            '<w:p><w:commentRangeStart w:id="0"/>'
+            '<w:r><w:t>Pagamento</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>30 dias</w:t></w:r>'
+            + (qualifier + end if extra else end + qualifier)
+            + '</w:p>',
+        )
+
+    changed = compare(clause(False), clause(True))
+    assert _kinds(changed) == {
+        'Comentário ausente ou alterado',
+        'Comentário recebido',
+    }
+    assert 'bloco 2' in changed['changes'][0]['detail']

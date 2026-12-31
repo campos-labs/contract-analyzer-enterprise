@@ -98,10 +98,10 @@ def _events(document, package, blocks):
             span = event.ranges[0]
         block = blocks.get(span.unit_id) if span else None
         if event.kind == EventKind.COMMENT:
-            anchor = (
-                (block.position, span.projection, span.start, span.end)
-                if block
-                else None
+            anchor = tuple(
+                (blocks[r.unit_id].position, r.projection, r.start, r.end)
+                for r in event.ranges
+                if r.projection == span.projection and r.unit_id in blocks
             )
             messages[
                 anchor, event.author, event.after, event.id in resolved
@@ -120,8 +120,6 @@ def _text(block, projection):
 
 
 def _translate(anchor, left, pairs):
-    if not anchor:
-        return None
     pos, projection, start, end = anchor
     target = pairs.get(pos)
     if not target:
@@ -153,11 +151,9 @@ def _unmatched(left, right, pairs):
     missing = Counter()
     for key, count in left[1].items():
         anchor, *identity = key
-        mapped = _translate(anchor, left[0], pairs)
+        mapped = tuple(_translate(part, left[0], pairs) for part in anchor)
         candidate = (mapped, *identity)
-        matched = (
-            min(count, remaining[candidate]) if mapped or not anchor else 0
-        )
+        matched = min(count, remaining[candidate]) if None not in mapped else 0
         if matched:
             remaining[candidate] -= matched
         if matched < count:
@@ -224,7 +220,7 @@ class _Report:
                 blocks = []
                 quote = 'Sem trecho'
                 if anchor:
-                    pos, projection, start, end = anchor
+                    pos, projection, start, end = anchor[0]
                     block = (right if i else left)[0][pos - 1]
                     blocks = [block]
                     text = _text(block, projection)
@@ -237,6 +233,12 @@ class _Report:
                     quote = (
                         f'{view}, caracteres {start + 1} a {end} · {context}'
                     )
+                    if len(anchor) > 1:
+                        last, _, _, until = anchor[-1]
+                        quote = (
+                            f'{view}, bloco {pos} · caractere {start + 1} '
+                            f'até bloco {last} · caractere {until} · {context}'
+                        )
                 detail = f'{author or "Sem autoria"} · {quote}'
                 if done:
                     detail += ' · Resolvido no Word'
