@@ -5,12 +5,19 @@ from importlib.resources import files
 
 import psycopg
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg import sql
 
 from .database import checkpoint_conninfo
 from .jobs import queue_app
 from .settings import Settings
 
-_MIGRATION_LOCK = 1100646
+MIGRATION_LOCK = 1100646
+# Índices concorrentes instalados por langgraph-checkpoint-postgres 3.2.1.
+_CHECKPOINT_TABLES = ('checkpoints', 'checkpoint_blobs', 'checkpoint_writes')
+
+
+class MigrationError(RuntimeError):
+    """Migração não concluída, com orientação para o operador."""
 
 
 async def _domain(connection: psycopg.AsyncConnection) -> None:
@@ -39,14 +46,49 @@ async def _domain(connection: psycopg.AsyncConnection) -> None:
             )
 
 
+async def _check_indexes(connection: psycopg.AsyncConnection) -> None:
+    # CREATE INDEX CONCURRENTLY interrompido pode deixar um índice inválido.
+    # O IF NOT EXISTS do saver verifica apenas o nome na próxima execução.
+    for table in _CHECKPOINT_TABLES:
+        name = f'{table}_thread_id_idx'
+        cursor = await connection.execute(
+            """
+            SELECT indisvalid FROM pg_index
+            WHERE indexrelid = to_regclass(%s) AND indrelid = to_regclass(%s)
+            """,
+            (f'cae_checkpoint.{name}', f'cae_checkpoint.{table}'),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            raise MigrationError(
+                f'Índice {name} ausente ou incompatível. Confira o schema '
+                'cae_checkpoint antes de repetir a migração.'
+            )
+        if not row[0]:
+            # Durante a inicialização, antes de liberar API e worker.
+            async with connection.transaction():
+                await connection.execute("SET LOCAL lock_timeout = '5s'")
+                await connection.execute(
+                    sql.SQL('REINDEX INDEX {}').format(
+                        sql.Identifier('cae_checkpoint', name)
+                    )
+                )
+
+
 async def migrate(database_url: str, settings: Settings) -> None:
     async with await psycopg.AsyncConnection.connect(
         database_url, autocommit=True
     ) as connection:
-        # A conexão mantém o lock até o fim da migração dos três schemas.
-        await connection.execute(
-            'SELECT pg_advisory_lock(%s)', (_MIGRATION_LOCK,)
+        # Aguardar dentro do SELECT retém um snapshot que pode bloquear
+        # o CREATE INDEX CONCURRENTLY do saver em outra conexão.
+        cursor = await connection.execute(
+            'SELECT pg_try_advisory_lock(%s)', (MIGRATION_LOCK,)
         )
+        if not (await cursor.fetchone())[0]:
+            raise MigrationError(
+                'Migração em andamento. Aguarde o término e tente novamente.'
+            )
+        # A sessão mantém o lock dos três schemas até a desconexão.
         await _domain(connection)
         await connection.execute('CREATE SCHEMA IF NOT EXISTS cae_queue')
         cursor = await connection.execute(
@@ -61,15 +103,25 @@ async def migrate(database_url: str, settings: Settings) -> None:
             checkpoint_conninfo(database_url)
         ) as saver:
             await saver.setup()
+        try:
+            await _check_indexes(connection)
+        except psycopg.errors.LockNotAvailable as error:
+            raise MigrationError(
+                'Índice ocupado. Pause os escritores e repita a migração.'
+            ) from error
 
 
 def main() -> None:
     settings = Settings()
     if not (database_url := settings.database_url):
         raise SystemExit('Configure APP_DATABASE_URL para executar migrações.')
-    asyncio.run(
-        migrate(database_url, settings), loop_factory=asyncio.SelectorEventLoop
-    )
+    try:
+        asyncio.run(
+            migrate(database_url, settings),
+            loop_factory=asyncio.SelectorEventLoop,
+        )
+    except MigrationError as error:
+        raise SystemExit(str(error)) from None
     print('Migrações aplicadas.')
 
 
