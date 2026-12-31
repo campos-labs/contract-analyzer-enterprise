@@ -41,7 +41,6 @@ _SENT = _doc('<w:p>' + _DEL + _INS + '</w:p>')
         (_p('30'), 'Coincide com o envio'),
         (_p('45'), 'Coincide com a base'),
         (_p('35'), 'Texto'),
-        ('<w:p>' + _DEL + _INS + '</w:p>', 'Revisão pendente'),
         (
             '<w:p>' + _DEL + '<w:r><w:t>30</w:t></w:r></w:p>',
             'Possível aceite parcial',
@@ -95,12 +94,13 @@ def test_inherited_style_change_and_fragmentation():
     assert not compare(_doc(_p('Multa')), fragmented)['changes']
 
 
-def _comment(done):
+def _comment(done, body=None):
     parts = make_parts()
     ns = 'http://schemas.microsoft.com/office/'
     parts[MAIN] = parts[MAIN].replace(
         '<w:p/>',
-        '<w:p><w:commentRangeStart w:id="0"/>'
+        body
+        or '<w:p><w:commentRangeStart w:id="0"/>'
         '<w:r><w:t>Multa</w:t></w:r><w:commentRangeEnd w:id="0"/>'
         '<w:r><w:commentReference w:id="0"/></w:r></w:p>',
     )
@@ -151,5 +151,71 @@ def test_unaligned_group_preserves_secondary_signals():
     assert _kinds(compare(before, after)) == {
         'Mudança composta',
         'Estrutura',
+        'Formatação',
+    }
+
+
+def test_preserved_revisions_are_not_differences():
+    result = compare(_SENT, _SENT)
+    assert result['changes'] == []
+    assert [c['kind'] for c in result['pending']] == ['Revisão pendente']
+
+
+def _deadline(second=False, prefix='', first='30 dias'):
+    def run(text, marked):
+        value = f'<w:r><w:t>{text}</w:t></w:r>'
+        if not marked:
+            return value
+        return (
+            '<w:commentRangeStart w:id="0"/>'
+            + value
+            + '<w:commentRangeEnd w:id="0"/>'
+            '<w:r><w:commentReference w:id="0"/></w:r>'
+        )
+
+    return _comment(
+        0,
+        prefix
+        + '<w:p>'
+        + run('Entrega em ', False)
+        + run(first, not second)
+        + run('. Pagamento em ', False)
+        + run('30 dias', second)
+        + '</w:p>',
+    )
+
+
+def test_comment_tracks_aligned_block_and_exact_occurrence():
+    sent = _deadline()
+    inserted = compare(sent, _deadline(prefix=_p('Novo')))
+    assert _kinds(inserted) == {'Inclusão'}
+    changed = compare(sent, _deadline(second=True))
+    assert _kinds(changed) == {
+        'Comentário ausente ou alterado',
+        'Comentário recebido',
+    }
+    before, after = changed['changes']
+    assert 'caracteres 12 a 18' in before['detail']
+    assert 'caracteres 34 a 40' in after['detail']
+
+
+def test_unique_comment_anchor_survives_edit_before_quote():
+    assert _kinds(
+        compare(
+            _deadline(True, first='45 dias'), _deadline(True, first='5 dias')
+        )
+    ) == {'Texto'}
+
+
+def test_shifted_labels_and_blank_blocks_keep_format_checks():
+    blocks = [_p('Nome'), _p(''), _p('Nome'), _p('')]
+    sent = _doc(*blocks)
+    result = compare(sent, _doc(_p('Novo'), *blocks))
+    assert _kinds(result) == {'Inclusão'}
+    assert not result['limitations']
+    assert 'Ambiguidade' in _kinds(compare(sent, _doc(*blocks, _p('Nome'))))
+    blocks[2] = _p('Nome', '<w:b/>')
+    assert _kinds(compare(sent, _doc(_p('Novo'), *blocks))) == {
+        'Inclusão',
         'Formatação',
     }

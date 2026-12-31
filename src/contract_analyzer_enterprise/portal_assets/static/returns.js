@@ -117,6 +117,14 @@ function differences(parent, group) {
   const title = group.current ? 'Contra a versão atual' : 'Contra o envio';
   append(section, 'h4', title + ' · ' + group.label + ' · ' + group.changes.length + ' diferença(s)');
   for (const reason of group.limitations) append(section, 'p', reason).className = 'return-alert';
+  const pending = group.pending || [];
+  if (pending.length) {
+    const list = append(section, 'details', '');
+    append(list, 'summary', 'Blocos com revisões pendentes preservadas (' + pending.length + ')');
+    for (const item of pending) {
+      append(list, 'p', 'Bloco ' + item.position + ' · ' + item.after);
+    }
+  }
   if (!group.changes.length) return;
   const filter = returnField(section, 'Filtrar por tipo', 'select');
   option(filter, '', 'Todas as diferenças');

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from itertools import zip_longest
 
+from .comparison_revisions import possible_partial
 from .comparison_styles import formatting
 from .model import EventKind, Projection
 from .opc import PackageLimits
@@ -97,20 +98,13 @@ def _events(document, package, blocks):
             span = event.ranges[0]
         block = blocks.get(span.unit_id) if span else None
         if event.kind == EventKind.COMMENT:
-            # Identificar a ocorrência no contexto, sem supor IDs estáveis.
-            where = block.position if block else None
-            context = ''
-            if block:
-                text = (
-                    block.text
-                    if span.projection == Projection.PROPOSED
-                    else block.base
-                )
-                context = text[
-                    span.start : span.start + min(160, span.end - span.start)
-                ]
+            anchor = (
+                (block.position, span.projection, span.start, span.end)
+                if block
+                else None
+            )
             messages[
-                where, context, event.author, event.after, event.id in resolved
+                anchor, event.author, event.after, event.id in resolved
             ] += 1
         elif block:
             block.revisions.append((
@@ -121,11 +115,63 @@ def _events(document, package, blocks):
     return messages
 
 
+def _text(block, projection):
+    return block.text if projection == Projection.PROPOSED else block.base
+
+
+def _translate(anchor, left, pairs):
+    if not anchor:
+        return None
+    pos, projection, start, end = anchor
+    target = pairs.get(pos)
+    if not target:
+        return None
+    old = _text(left[pos - 1], projection)
+    new = _text(target, projection)
+    if old != new:
+        # Só remapear edições no entorno quando o trecho for inequívoco.
+        quote = old[start:end]
+        if (
+            not quote
+            or old.find(quote) != old.rfind(quote)
+            or new.find(quote) < 0
+            or new.find(quote) != new.rfind(quote)
+        ):
+            return None
+        offset = new.index(quote)
+        if (
+            old[:start] != new[:offset]
+            and old[end:] != new[offset + len(quote) :]
+        ):
+            return None
+        start, end = offset, offset + len(quote)
+    return target.position, projection, start, end
+
+
+def _unmatched(left, right, pairs):
+    remaining = right[1].copy()
+    missing = Counter()
+    for key, count in left[1].items():
+        anchor, *identity = key
+        mapped = _translate(anchor, left[0], pairs)
+        candidate = (mapped, *identity)
+        matched = (
+            min(count, remaining[candidate]) if mapped or not anchor else 0
+        )
+        if matched:
+            remaining[candidate] -= matched
+        if matched < count:
+            missing[key] = count - matched
+    return missing, +remaining
+
+
 @dataclass
 class _Report:
     original: list
     changes: list = field(default_factory=list)
     risks: set = field(default_factory=set)
+    pairs: dict = field(default_factory=dict)
+    pending: list = field(default_factory=list)
 
     def preview(self, text):
         if text and len(text) > _MAX_TEXT:
@@ -136,9 +182,12 @@ class _Report:
         return text
 
     def add(self, kind, left, right, detail='', *, message=None):
-        if len(self.changes) >= _MAX_CHANGES:
+        items = self.pending if kind == 'Revisão pendente' else self.changes
+        if len(items) >= _MAX_CHANGES:
             self.risks.add(
-                'Limite de diferenças atingido. Comparação parcial.'
+                'Limite de pendências atingido. Inventário parcial.'
+                if items is self.pending
+                else 'Limite de diferenças atingido. Comparação parcial.'
             )
             return
         old = left[0].position if left else None
@@ -149,7 +198,7 @@ class _Report:
             initial = '\n'.join(
                 self.original[u.position - 1].text for u in left
             )
-        self.changes.append(
+        items.append(
             dict(
                 kind=kind,
                 previous_position=old,
@@ -170,11 +219,25 @@ class _Report:
         )
 
     def comments(self, left, right):
-        for i in (0, 1):
-            missing = (left[1] - right[1]) if not i else (right[1] - left[1])
-            for (pos, quote, author, msg, done), count in missing.items():
-                blocks = [(right if i else left)[0][pos - 1]] if pos else []
-                detail = f'{author or "Sem autoria"} · {quote or "Sem trecho"}'
+        for i, missing in enumerate(_unmatched(left, right, self.pairs)):
+            for (anchor, author, msg, done), count in missing.items():
+                blocks = []
+                quote = 'Sem trecho'
+                if anchor:
+                    pos, projection, start, end = anchor
+                    block = (right if i else left)[0][pos - 1]
+                    blocks = [block]
+                    text = _text(block, projection)
+                    view = (
+                        'base'
+                        if projection == Projection.BASELINE
+                        else 'proposta'
+                    )
+                    context = text[max(0, start - 30) : end + 30]
+                    quote = (
+                        f'{view}, caracteres {start + 1} a {end} · {context}'
+                    )
+                detail = f'{author or "Sem autoria"} · {quote}'
                 if done:
                     detail += ' · Resolvido no Word'
                 self.add(
@@ -189,13 +252,7 @@ class _Report:
 
 
 def _revision(report, a, b):
-    old = [k for k, _, _ in a.revisions]
-    new = [k for k, _, _ in b.revisions]
-    pair = [EventKind.DELETE, EventKind.INSERT]
-    # Um par pode coexistir com outras revisões. Não concluir qual foi
-    # aceite se apenas uma das duas contagens caiu.
-    counts = [old.count(k) - new.count(k) for k in pair]
-    if all(k in old for k in pair) and sorted(counts) == [0, 1] and new:
+    if possible_partial([a], [b]):
         report.risks.add('Possível aceite parcial. Conferir no Word.')
         kind = 'Possível aceite parcial'
     elif a.revisions and not b.revisions and b.text == a.text:
@@ -222,6 +279,7 @@ def _description(left, right):
 
 
 def _paired(report, a, b):
+    report.pairs[a.position] = b
     if a.structure != b.structure:
         report.add(
             'Estrutura', [a], [b], 'Conferir título, numeração ou célula.'
@@ -259,7 +317,10 @@ def _region(report, left, right):
             report.add(
                 'Formatação', left, right, 'Grupo com aparência distinta.'
             )
-        if any(u.revisions for u in left + right):
+        if possible_partial(left, right):
+            report.risks.add('Possível aceite parcial. Conferir no Word.')
+            report.add('Possível aceite parcial', left, right)
+        elif any(u.revisions for u in left + right):
             report.add(
                 'Revisões do Word', left, right, 'Conferir eventos no grupo.'
             )
@@ -294,15 +355,32 @@ def _align(report, left, right):
     seq = SequenceMatcher(
         None, [u.text for u in left], [u.text for u in right], autojunk=False
     )
-    stable = {i + k for i, _, n in seq.get_matching_blocks() for k in range(n)}
+    stable = {
+        i + k + 1: j + k + 1
+        for i, j, n in seq.get_matching_blocks()
+        for k in range(n)
+    }
     for text in dict.fromkeys([*x, *y]):
         aa, bb = x[text], y[text]
         if text in unique:
             a, b = aa[0], bb[0]
-            if a.position - 1 not in stable:
+            if a.position not in stable:
                 report.add('Possível deslocamento', aa, bb)
             _paired(report, a, b)
-        elif aa != bb and (max(len(aa), len(bb)) > 1 or aa and bb):
+        elif (
+            aa
+            and len(aa) == len(bb)
+            and all(
+                stable.get(a.position) == b.position
+                for a, b in zip(aa, bb, strict=True)
+            )
+        ):
+            for a, b in zip(aa, bb, strict=True):
+                _paired(report, a, b)
+        elif max(len(aa), len(bb)) > 1 or aa and bb:
+            if possible_partial(aa, bb):
+                report.risks.add('Possível aceite parcial. Conferir no Word.')
+                report.add('Possível aceite parcial', aa, bb)
             report.risks.add(
                 'Blocos repetidos ou vazios sem correspondência segura.'
             )
@@ -346,4 +424,8 @@ def compare(
                 )
         _align(report, a[0], b[0])
         report.comments(a, b)
-    return {'changes': report.changes, 'limitations': sorted(report.risks)}
+    return {
+        'changes': report.changes,
+        'pending': report.pending,
+        'limitations': sorted(report.risks),
+    }
