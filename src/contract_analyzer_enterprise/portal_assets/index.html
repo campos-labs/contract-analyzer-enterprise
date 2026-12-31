@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="{{ url_for('portal-assets', path='portal.css').path }}">
   <script defer src="{{ url_for('portal-assets', path='vendor/htmx-2.0.11.min.js').path }}" integrity="sha384-2OatzQy1H+Zd/IIrjr1TcuDGqLXeHhbooAyJY1KdQMKnr4LZ22k31GBLdYKHmVjg"></script>
   <script defer src="{{ url_for('portal-assets', path='decisions.js').path }}"></script>
+  <script defer src="{{ url_for('portal-assets', path='returns.js').path }}"></script>
   <script defer src="{{ url_for('portal-assets', path='portal.js').path }}"></script>
 </head>
 <body>
@@ -56,6 +57,13 @@
             <p>Eventos disponíveis nesta versão. A autoria declarada no arquivo não comprova aprovação.</p>
             <div id="word-events-list"></div>
           </details>
+        </section>
+        <section id="returns" hidden>
+          <div class="account">
+            <h2>Devoluções e histórico</h2>
+            <button type="button" id="refresh-returns" class="secondary">Atualizar lista</button>
+          </div>
+          <div id="return-content"></div>
         </section>
         <section>
           <h2>Regra e fonte</h2>

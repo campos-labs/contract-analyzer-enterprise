@@ -258,6 +258,7 @@ function showRedline(panel, summary, row, approved, path, key, inventory) {
       if (!panel.isConnected) return;
       panel.replaceChildren(panel.querySelector('h3'), summary);
       showRedline(panel, summary, row, approved, path, key, {...inventory, manifest});
+      if (state.workspace?.id === manifest.workspace_id && $('returns').hidden) loadReturns(workspacePath(), state.generation);
     } catch (error) {
       disable(false);
       status.textContent = error.message + ' Atualize a revisão antes de tentar novamente.';
@@ -270,14 +271,7 @@ function showRedline(panel, summary, row, approved, path, key, inventory) {
     doc.href = '/api/v1' + path + '/' + sha256;
     const details = append(downloads, 'button', 'Baixar manifesto (.json)');
     details.className = 'secondary';
-    details.onclick = () => {
-      const blob = new Blob([JSON.stringify(manifest, null, 2)], {type: 'application/json'});
-      const link = document.createElement('a');
-      link.href = URL.createObjectURL(blob);
-      link.download = 'manifesto-' + sha256 + '.json';
-      link.click();
-      window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-    };
+    details.onclick = () => downloadManifest(manifest);
   }
 }
 

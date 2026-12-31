@@ -108,6 +108,8 @@ async function loadWorkspace(id) {
   $('word-events').hidden = true;
   $('word-events-list').replaceChildren();
   $('workspace-content').hidden = true;
+  $('returns').hidden = true;
+  $('return-content').replaceChildren();
   $('review-section').hidden = true;
   $('review-history').hidden = true;
   $('result').hidden = true;
@@ -118,7 +120,7 @@ async function loadWorkspace(id) {
   state.workspace = workspace;
   $('workspace-id').textContent = id;
   $('workspace-content').hidden = false;
-  await loadHistory(root, generation);
+  const [returns] = await Promise.all([loadReturns(root, generation), loadHistory(root, generation)]);
   if (generation !== state.generation) return;
   $('policy').replaceChildren();
   option($('policy'), '', 'Selecione uma regra');
@@ -133,7 +135,8 @@ async function loadWorkspace(id) {
     $('inspection-status').textContent = 'Inspeção · ' + states[inspection.status];
     if (inspection.report) {
       state.inspection = inspection;
-      showScope(inspection.report.documents);
+      const adopted = returns?.find(item => item.adopted_version === workspace.current_version);
+      showScope(inspection.report.documents, adopted?.annex_numbers);
       showWordEvents(inspection.report.documents);
     }
   });
@@ -159,7 +162,7 @@ function showWordEvents(documents) {
   $('word-events').hidden = !parent.childElementCount;
 }
 
-function showScope(documents) {
+function showScope(documents, annexNumbers) {
   const parent = $('unit-selects');
   parent.replaceChildren();
   $('annexes').replaceChildren();
@@ -175,7 +178,7 @@ function showScope(documents) {
       input.required = true;
       input.min = 1;
       input.max = 8;
-      input.value = match ? (number || '') : (documents.length === 2 ? 1 : '');
+      input.value = annexNumbers ? (annexNumbers[index - 1] ?? '') : match ? (number || '') : (documents.length === 2 ? 1 : '');
     }
     const label = append(parent, 'label', index === 0 ? 'Trecho do principal' : 'Trecho do arquivo ' + index);
     const select = append(label, 'select', '');
@@ -405,6 +408,7 @@ submit('review', async (data, form) => {
 });
 
 $('workspace').addEventListener('change', () => loadWorkspace($('workspace').value).catch((error) => notice(error.message)));
+$('refresh-returns').addEventListener('click', () => loadReturns(workspacePath(), state.generation));
 $('mode').addEventListener('change', updateMode);
 $('review-picker').addEventListener('change', () => {
   const id = $('review-picker').value;
