@@ -70,9 +70,9 @@ def field_limitations(
     for node in _field_content(story):
         if node.tag == w('p'):
             state.paragraph(node)
-        elif node.tag == w('del'):
-            # O campo só existe na base. Não alterar a pilha nem as
-            # fronteiras de campos comuns às duas projeções.
+        elif node.tag in {w('del'), w('ins')}:
+            # Um campo fechado na exclusão não atravessa o parágrafo.
+            # Preservar a pilha de campos comuns às duas projeções.
             if state.stack or node.getparent() is not state.current:
                 state.ambiguous = True
             else:
@@ -97,17 +97,28 @@ def _field_content(story: etree._Element) -> Iterator[etree._Element]:
             # Caixas de texto são outra story, já inventariada pelo leitor.
             walker.skip_subtree()
         elif node.tag == w('del'):
-            if node.find(
-                './/' + w('fldChar')
-            ) is not None and _closed_deletion(node, node.getparent()):
-                yield node
+            if node.find('.//' + w('fldChar')) is None:
+                continue
+            parent = node.getparent()
+            # Apenas ins > del sem irmãos. A revisão aninhada continua
+            # ilegível, mas podemos limitar o dano ao seu parágrafo.
+            envelope = node
+            if (
+                parent.tag == w('ins')
+                and len(parent) == 1
+                and value(parent, 'id')
+                and value(node, 'id')
+            ):
+                envelope = parent
+            if _closed_deletion(node, envelope.getparent()):
+                yield envelope
                 walker.skip_subtree()
         else:
             yield node
 
 
 def _closed_deletion(deletion, paragraph):
-    """Provar apenas campos planos e completos numa exclusão direta."""
+    """Provar apenas campos planos e completos numa exclusão."""
     if (
         paragraph is None
         or paragraph.tag != w('p')
