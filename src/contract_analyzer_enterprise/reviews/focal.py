@@ -128,6 +128,9 @@ async def schedule(
             'as_of': datetime.now(UTC).date().isoformat(),
         }
         _bind_annexes(snapshot, inspection['report'], command)
+        await _check_adopted_annexes(
+            connection, command.inspection_id, snapshot
+        )
         snapshot['model']['input_byte_limit'] = (
             settings.review_input_byte_limit
         )
@@ -157,6 +160,24 @@ async def schedule(
             ),
         )
         return run_id
+
+
+async def _check_adopted_annexes(connection, inspection_id, snapshot):
+    cursor = await connection.execute(
+        """
+        SELECT f.annex_number FROM cae_domain.return_adoptions a
+        JOIN cae_domain.return_files f ON f.return_id=a.return_id
+        WHERE a.inspection_id=%s AND f.position>0 ORDER BY f.position
+        """,
+        (inspection_id,),
+    )
+    expected = [row['annex_number'] for row in await cursor.fetchall()]
+    if expected and expected != [
+        d['annex_number'] for d in snapshot['documents'][1:]
+    ]:
+        raise FocalConflict(
+            'Confira a numeração dos anexos da devolução adotada.'
+        )
 
 
 def _bind_annexes(snapshot, report, command):

@@ -64,13 +64,13 @@ class _UploadLimit(MultiPartException):
 class _CompleteMultipart(MultiPartParser):
     complete = False
 
-    def __init__(self, request: Request):
+    def __init__(self, request: Request, *, negotiation: bool):
         super().__init__(
             request.headers,
             self._complete_stream(request),
             max_files=MAX_ATTACHMENTS + 1,
-            max_fields=1,
-            max_part_size=32,
+            max_fields=3 if negotiation else 1,
+            max_part_size=64 if negotiation else 32,
         )
 
     def on_end(self) -> None:
@@ -93,12 +93,14 @@ async def _bounded_stream(request: Request) -> AsyncIterator[bytes]:
         yield chunk
 
 
-async def _parse_form(request: Request) -> FormData:
+async def parse_form(request: Request, *, negotiation=False) -> FormData:
     media_type = request.headers.get('content-type', '').partition(';')[0]
     if media_type.strip().lower() != 'multipart/form-data':
         raise HTTPException(415, 'Envie os arquivos como multipart/form-data.')
     try:
-        return await _CompleteMultipart(request).parse()
+        return await _CompleteMultipart(
+            request, negotiation=negotiation
+        ).parse()
     except _UploadLimit as error:
         raise HTTPException(413, str(error)) from error
     except MultiPartException as error:
@@ -118,15 +120,29 @@ def _read_version(form: FormData) -> int:
     return version
 
 
-async def _read_files(form: FormData) -> list[bytes]:
-    if set(form) - {'principal', 'anexos', 'expected_version'}:
+async def read_files(form: FormData, *, negotiation=False) -> list[bytes]:
+    allowed = (
+        {
+            'principal',
+            'attachments',
+            'run_id',
+            'annex_numbers',
+            'replace_attachments',
+        }
+        if negotiation
+        else {'principal', 'anexos', 'expected_version'}
+    )
+    if set(form) - allowed:
         raise HTTPException(422, 'Campo de envio desconhecido.')
     principal = form.getlist('principal')
     if len(principal) != 1:
         raise HTTPException(422, 'Envie exatamente um DOCX principal.')
     files = []
     remaining = MAX_TOTAL_INPUT_BYTES
-    for part in [*principal, *form.getlist('anexos')]:
+    for part in [
+        *principal,
+        *form.getlist('attachments' if negotiation else 'anexos'),
+    ]:
         if (
             not isinstance(part, UploadFile)
             or not (part.filename or '').lower().endswith('.docx')
@@ -150,10 +166,10 @@ async def _submission(
     # Autoriza antes de ler o corpo multipart ou abrir arquivos.
     await workspaces.get_workspace(state.pool, workspace_id, user)
     async with state.upload_slots:
-        form = await _parse_form(request)
+        form = await parse_form(request)
         try:
             version = _read_version(form)
-            raw_files = await _read_files(form)
+            raw_files = await read_files(form)
         finally:
             await form.close()
         revisions = await to_thread(workspaces.validate_originals, raw_files)
