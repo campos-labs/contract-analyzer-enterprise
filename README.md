@@ -310,6 +310,20 @@ docker compose ps -a
 docker compose logs --tail 100 migrate worker
 ```
 
+Execute um migrador por banco, com conexão direta ao PostgreSQL. O lock
+de sessão cobre domínio, fila e checkpoints. Se outra execução já detiver
+o lock, o concorrente sai com código 1 antes de alterar o banco. Aguarde o
+término da primeira e repita o comando de migração ou `docker compose up -d`.
+Só libere API e worker após a migração terminar com código 0.
+
+Após interrupção, execute o mesmo comando. A inicialização verifica os três
+índices de thread do checkpointer e reconstrói apenas os inválidos com
+`REINDEX INDEX`. A reconstrução pode bloquear gravações. Faça-a antes de
+iniciar os serviços, com o proprietário dos índices. Se a aquisição do lock
+da reconstrução exceder cinco segundos, pause os escritores e repita.
+Esse limite não restringe a duração de toda a migração. Ao atualizar o
+checkpointer, confira os nomes dos índices e as migrações da nova versão.
+
 O Compose reinicia API, worker e banco após falhas de processo. A migração
 deve aparecer com saída `0`. A fila usa heartbeat e o recuperador no worker
 para recolocar jobs abandonados em processamento após o reinício, mesmo
