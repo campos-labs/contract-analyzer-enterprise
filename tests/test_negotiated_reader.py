@@ -91,11 +91,67 @@ def test_deleted_marker_can_cross_paragraph_boundary(across):
     assert doc.textual_coverage_complete
     units = {u.id: u for u in doc.units}
     comment = next(e for e in doc.events if e.kind is EventKind.COMMENT)
-    assert all(r.projection is Projection.BASELINE for r in comment.ranges)
     assert [
         units[r.unit_id].baseline_view.text[r.start : r.end]
         for r in comment.ranges
+        if r.projection is Projection.BASELINE
     ] == expected
+    assert [
+        units[r.unit_id].proposed_view.text[r.start : r.end]
+        for r in comment.ranges
+        if r.projection is Projection.PROPOSED
+    ] == ([] if across else ['Prazo'])
+
+
+LEAD = '<w:r><w:t>Prazo</w:t></w:r>'
+OPEN = '<w:del w:id="8">'
+CLOSE = '</w:del>'
+
+
+@pytest.mark.parametrize(
+    ('body', 'baseline', 'proposed'),
+    [
+        (START + LEAD + OPEN + DAYS + END + CLOSE + REF, 'Prazo30', 'Prazo'),
+        (START + LEAD + OPEN + DAYS + END + REF + CLOSE, 'Prazo30', ''),
+        (OPEN + START + DAYS + CLOSE + END + REF, '30', ''),
+        (OPEN + START + DAYS + END + CLOSE + REF, '30', ''),
+        (
+            OPEN + START + DAYS + CLOSE + REPLACEMENT + LEAD + END + REF,
+            '30Prazo',
+            '35Prazo',
+        ),
+        (
+            OPEN
+            + START
+            + DAYS
+            + CLOSE
+            + LEAD
+            + '</w:p><w:p>'
+            + LEAD
+            + END
+            + REF,
+            '30PrazoPrazo',
+            'PrazoPrazo',
+        ),
+    ],
+)
+def test_comment_scope_after_accepting_or_rejecting_deletion(
+    body, baseline, proposed
+):
+    doc = _read(f'<w:p>{body}</w:p>', (4,))
+    assert doc.textual_coverage_complete
+    units = {u.id: u for u in doc.units}
+    comment = next(e for e in doc.events if e.kind is EventKind.COMMENT)
+
+    def scope(projection):
+        return ''.join(
+            getattr(units[r.unit_id], projection.value).text[r.start : r.end]
+            for r in comment.ranges
+            if r.projection is projection
+        )
+
+    assert scope(Projection.BASELINE) == baseline
+    assert scope(Projection.PROPOSED) == proposed
 
 
 @pytest.mark.parametrize(

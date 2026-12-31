@@ -132,12 +132,18 @@ def _marker_parent(marker: etree._Element) -> etree._Element | None:
     return parent
 
 
-def deleted_comment_ids(
+@dataclass(frozen=True, slots=True)
+class _DeletedMarkers:
+    validated: frozenset[str] = frozenset()
+    references: frozenset[str] = frozenset()
+
+
+def deleted_comment_markers(
     body: etree._Element, comments: etree._Element | None
-) -> frozenset[str]:
+) -> _DeletedMarkers:
     """Validar a sequência de marcadores da parte antes de ler exclusões."""
     if comments is None or comments.tag != w('comments'):
-        return frozenset()
+        return _DeletedMarkers()
     counts = Counter(value(c, 'id') for c in comments.findall(w('comment')))
     order = (
         w('commentRangeStart'),
@@ -146,6 +152,7 @@ def deleted_comment_ids(
     )
     stages: Counter[str] = Counter()
     deleted = set()
+    references = set()
     for marker in body.iter(*order):
         cid = value(marker, 'id')
         if not cid or not cid.isdecimal() or counts[cid] != 1:
@@ -153,6 +160,8 @@ def deleted_comment_ids(
         parent = _marker_parent(marker)
         if parent is not None and parent.tag == w('del'):
             deleted.add(cid)
+            if marker.tag == w('commentReference'):
+                references.add(cid)
             parent = parent.getparent()
         step = stages[cid]
         if (
@@ -164,7 +173,8 @@ def deleted_comment_ids(
             stages[cid] = -1
         else:
             stages[cid] += 1
-    return frozenset(cid for cid in deleted if stages[cid] == len(order))
+    valid = frozenset(cid for cid in deleted if stages[cid] == len(order))
+    return _DeletedMarkers(valid, valid & references)
 
 
 @dataclass(slots=True)
@@ -172,7 +182,7 @@ class CommentRanges:
     records: dict[str, _CommentRange] = field(default_factory=dict)
     active: set[str] = field(default_factory=set)
     remaining_spans: int = MAX_COMMENT_SPANS
-    deleted_ids: frozenset[str] = frozenset()
+    deleted: _DeletedMarkers = _DeletedMarkers()
 
     def gap(self) -> None:
         for comment_id in self.active:
@@ -243,11 +253,11 @@ class ParagraphText:
             self._offsets(),
             strict=True,
         ):
-            # O aceite no Word pode apagar a referência. Nunca transferir
-            # a observação para a nova redação por proximidade.
+            # Com a referência viva, o Word conserva o trecho sobrevivente
+            # mesmo se um dos delimitadores estiver na exclusão.
             if (
                 projection is Projection.PROPOSED
-                and comment_id in self.comments.deleted_ids
+                and comment_id in self.comments.deleted.references
             ):
                 continue
             if start < end:
@@ -406,7 +416,7 @@ class ParagraphText:
     def _revision(self, node: etree._Element, path: str) -> None:
         word_id = value(node, 'id')
         if word_id is None or not _supports_text_revision(
-            node, self.comments.deleted_ids
+            node, self.comments.deleted.validated
         ):
             self._gap('unsupported_text_revision', path)
             return

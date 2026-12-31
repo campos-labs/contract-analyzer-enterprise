@@ -27,7 +27,7 @@ from .word_text import (
     CommentRanges,
     ParagraphText,
     children,
-    deleted_comment_ids,
+    deleted_comment_markers,
     has_alternate_content,
     value,
     w,
@@ -201,7 +201,7 @@ class _Map:
             raise ValueError('A parte principal DOCX não contém w:body.')
         body_path = '/w:document[1]/w:body[1]'
         self.field_paragraphs = field_limitations(body)
-        self.comments.deleted_ids = deleted_comment_ids(
+        self.comments.deleted = deleted_comment_markers(
             body, _related_tree(self.package, 'comments')
         )
         # Revisões por intervalo podem atravessar parágrafos e tabelas.
